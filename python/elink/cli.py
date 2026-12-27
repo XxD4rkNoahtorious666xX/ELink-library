@@ -8,7 +8,7 @@ import argparse
 import logging
 from time import monotonic
 
-from ._core import ELink
+from . import ELink
 
 
 def main():
@@ -39,7 +39,15 @@ def main():
     try:
         with elink:
             next_message = monotonic()
-            while True:
+            print(f"E-Link started: {elink.elinkID}")
+            previous = []
+            while elink.running:
+                peers = elink.get_connections()
+                for peer in sorted(set(peers) - set(previous)):
+                    print(f"Connected to {peer}")
+                for peer in sorted(set(previous) - set(peers)):
+                    print(f"Disconnected from {peer}")
+                previous = peers
                 received = elink.receive(timeout=0.5)
                 if received is not None:
                     sender, message = received
