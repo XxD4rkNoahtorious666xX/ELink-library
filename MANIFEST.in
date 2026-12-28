@@ -2,5 +2,5 @@ include README.md CMakeLists.txt library.json library.properties
 recursive-include src *.cpp *.hpp
 recursive-include platforms *.cpp *.hpp
 recursive-include bindings *.cpp
-recursive-include examples *.cpp *.ino *.ini
-recursive-include tests *.py *.cpp
+recursive-include tests *.py *.cpp *.ini
+prune tests/esp32/.pio
