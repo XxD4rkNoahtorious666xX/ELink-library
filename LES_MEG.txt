@@ -1,80 +1,24 @@
-E-LINK LIBRARY - AUTOMATISK VERSJONERING OG PUBLISERING
+E-Link — rettelse av automatisk Release-publisering
+=================================================
 
-Dette er en oppdatering for ELink-library (IKKE firmware-, Manager- eller
-Launcher-repositoryet). Den er basert på bygge-workflowen som tidligere
-ble laget for Python/C++/ESP32-biblioteket.
+Pakk ut scripts/ og tests/ i roten av ELink-library, og erstatt de to
+eksisterende filene. Ikke endre .github/workflows/build.yml.
 
-INSTALLASJON EN GANG
-1. Pakk ut ZIP-filen.
-2. Kopier innholdet til roten i ELink-library:
-   .github/workflows/build.yml (erstatt eksisterende build.yml)
-   scripts/auto_release.py
-   tests/test_auto_release.py
-   Behold alle andre kodefiler og workflow-filer.
-3. Forsikre deg om at scripts/auto_release.py og den skjulte .github-mappen
-   faktisk er med. Fra PowerShell i ELink-library:
-      git add .github/workflows/build.yml scripts/auto_release.py tests/test_auto_release.py
-      git commit -m "Enable automatic E-Link releases"
-      git push origin main
-4. Følg workflowen på GitHub -> Actions -> Build E-Link.
-   Utgivelsen dukker opp under Releases når alle jobbene er ferdige.
-   I Manager: Biblioteker -> Oppdater.
+I PowerShell, fra roten av ditt ELink-library-repository:
 
-DAGLIG BRUK
-Vanlig commit og push = neste patch-versjon:
-      git add .
-      git commit -m "Fix connection handling"
-      git push
-For minor eller major, start siste commit-melding med henholdsvis
-"minor:" eller "major:". Eksempel:
-      git commit -m "minor: Add connection statistics"
+git add scripts/auto_release.py tests/test_auto_release.py
+git commit -m "Fix E-Link release publication"
+git push origin main
 
-Første utgivelse bruker versjon fra [project].version i pyproject.toml
-hvis ingen vX.Y.Z-tagger eller tilsvarende releases finnes. Deretter
-beregnes neste versjon fra høyeste eksisterende stabile tag/release.
-Hvis utgangspunktet i pyproject.toml er høyere, brukes det som minimum.
-Du trenger ikke oppdatere dette feltet ved hver utgivelse.
+GitHub Actions bygger, tester, velger neste ledige versjon og publiserer
+automatisk. Eventuelt gammelt utkast/tag fra 0.2.0 beholdes; ingen manuell
+sletting eller versjonsendring er nødvendig.
 
-DETTE SKJER AUTOMATISK
-- Version-jobben velger X.Y.Z og gjenkjenner allerede publiserte commits.
-- Python-wheels bygges og testes på tidligere Windows/Linux-matrise.
-  C++ bygges på Windows/Linux/macOS; ESP32-testen kompileres.
-- Samme versjonsnummer settes i [project].version, CMakeLists.txt og
-  library.json/library.properties dersom disse finnes i prosjektroten.
-- Bare når alle bygg/tester er grønne, opprettes en versjonert Git-snapshot.
-  Taggen peker til snapshotet, som er en egen commit med original main-commit
-  som forelder. Ingen automatiske versjonscommits pushes til main.
-- Alle wheel-artifacts kontrolleres, pakkes sammen med kildekode-ZIP og
-  SHA256SUMS.txt, og lastes opp til en draft release.
-- Opplastede filstørrelser/status og tilgjengelige digests verifiseres.
-  Deretter publiseres releasen. Den kan lastes ned i Manager.
-- Ny kjøring av samme publiserte kildecommit hopper over publisering.
-  Ufullstendig egen draft kan gjenopptas uten å overskrive ferdig publiserte
-  releases. En kjøring som er forbigått av nyere main publiserer ikke.
+Endring: Release opprettes via REST API. ID-en fra opprettelsen brukes
+til kontroll, filopplasting og publisering. Eksisterende ferdige Releases
+overskrives ikke. Automatisk genererte release notes er slått av for å
+beholde eierskapsmarkøren som en eksakt linje i beskrivelsen.
 
-VIKTIG
-- En manuell versjonstag er ikke nødvendig; tagger trigges ikke lenger
-  som publiseringskommando. Bruk push til main eller Run workflow på main.
-- Pull requests bygger og tester, men publiserer ikke.
-- GitHub Actions trenger lov til å skrive tags og Releases i dette repoet.
-  Publish-jobben ber eksplisitt om contents: write med GitHub sin innebygde
-  GITHUB_TOKEN. Hvis repository-/organisasjonsregler blokkerer dette, må
-  tillatelsene justeres. Det er ikke nødvendig med LAUNCHER_TOKEN eller PAT
-  for normal publisering til samme ELink-library-repository.
-- Offentlig repo for anonyme Manager-nedlastinger.
-- Ingen firmware flasher eller Manager oppgraderes automatisk ved release.
-  Programmene som bruker biblioteket kan beholde sine valgte versjoner.
-- Hvis din pyproject.toml bruker dynamisk versjonering i stedet for et
-  statisk [project].version-felt, eller du har andre versjonsfiler,
-  stopper scriptet ved uventet metadata. Det gjetter ikke.
-- Versjonen i main er start-/minimumsversjonen. Faktisk publisert versjon
-  ligger i den versjonerte release-taggen, wheel og kildekode-ZIP.
-- Hvis publisering feiler, åpne Actions og bruk Re-run all jobs eller
-  Workflow dispatch på samme main-commit. Ikke slett eller flytt tagger
-  som allerede er publisert.
-
-VERIFISERING
-10 offline-tester kjørt (versjonering, metadata, artifacts, kontrollsum
-og versjonert Git-tag/snapshot i et midlertidig lokalt repository).
-Workflowen er kontrollert syntaktisk, men ikke kjørt i din ekte GitHub
-Actions eller mot produksjonsrepoet. Ingen endringer er pushet til GitHub.
+Lokal test: python -m unittest discover -s tests -p test_auto_release.py
+14 tester bestått, inkludert simulert GitHub API og lokalt Git-repository.
+Ikke testet mot GitHub live.

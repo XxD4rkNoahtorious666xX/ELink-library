@@ -99,6 +99,88 @@ class ArtifactTests(unittest.TestCase):
             root=Path(tmp);a=self.setup_artifacts(root,"0.3.0")
             with self.assertRaises(ValueError):mod.collect_wheels(a,"0.3.1",root/"out")
 
+class PublishTests(unittest.TestCase):
+    tag="v0.2.1"
+    marker="ELink-Source: "+"a"*40
+
+    def test_id_based_publish_and_resume(self):
+        import copy
+        with tempfile.TemporaryDirectory() as tmp:
+            files={}
+            for name in ("first.whl","second.zip","SHA256SUMS.txt"):
+                path=Path(tmp)/name
+                path.write_bytes(name.encode())
+                files[name]=path
+            release=dict(id=451,tag_name=self.tag,draft=True,prerelease=False,
+                         body=self.marker,assets=[])
+            calls=[]
+            def fake(repo,method,endpoint,*,payload=None,asset=None):
+                calls.append((method,endpoint))
+                if method=="POST" and endpoint=="releases":
+                    self.assertEqual(payload["tag_name"],self.tag)
+                    self.assertTrue(payload["draft"])
+                    self.assertIn(self.marker,payload["body"].splitlines())
+                    return copy.deepcopy(release)
+                if method=="GET":
+                    self.assertEqual(endpoint,"releases/451")
+                elif method=="POST":
+                    self.assertEqual(endpoint,"releases/451/assets")
+                    item=dict(id=900+len(release["assets"]),name=asset.name,
+                              size=asset.stat().st_size,state="uploaded",digest="sha256:"+mod.sha256(asset))
+                    release["assets"].append(item)
+                    return copy.deepcopy(item)
+                elif method=="PATCH":
+                    self.assertEqual(endpoint,"releases/451")
+                    self.assertFalse(payload["draft"])
+                    release["draft"]=False
+                else:
+                    self.fail(f"Unexpected method: {method} {endpoint}")
+                return copy.deepcopy(release)
+            with patch.object(mod,"api",side_effect=fake),patch.object(mod,"releases",side_effect=AssertionError("List must not be needed")):
+                mod.publish_draft(mod.REPO,self.tag,"0.2.1",self.marker,files,None)
+            self.assertFalse(release["draft"])
+            self.assertEqual(len(release["assets"]),3)
+            self.assertEqual(calls.count(("POST","releases")),1)
+            release["draft"]=True
+            calls.clear()
+            with patch.object(mod,"api",side_effect=fake):
+                mod.publish_draft(mod.REPO,self.tag,"0.2.1",self.marker,files,copy.deepcopy(release))
+            self.assertFalse(release["draft"])
+            self.assertFalse(any(method=="POST" for method,endpoint in calls))
+
+    def test_unowned_or_published_release_refused(self):
+        existing=dict(id=1,tag_name=self.tag,draft=True,body="other",assets=[])
+        with patch.object(mod,"api") as api:
+            with self.assertRaises(RuntimeError):
+                mod.publish_draft(mod.REPO,self.tag,"0.2.1",self.marker,{},existing)
+            existing.update(body=self.marker,draft=False)
+            with self.assertRaises(RuntimeError):
+                mod.publish_draft(mod.REPO,self.tag,"0.2.1",self.marker,{},existing)
+            api.assert_not_called()
+
+    def test_draft_changes_before_upload(self):
+        existing=dict(id=1,tag_name=self.tag,draft=True,body=self.marker,assets=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"test.whl"
+            path.write_bytes(b"wheel")
+            with patch.object(mod,"api",return_value=dict(existing,draft=False)) as api:
+                with self.assertRaises(RuntimeError):
+                    mod.publish_draft(mod.REPO,self.tag,"0.2.1",self.marker,{path.name:path},existing)
+                api.assert_called_once_with(mod.REPO,"GET","releases/1")
+
+    def test_bad_asset_replaced_in_owned_draft(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"test.whl"
+            path.write_bytes(b"wheel")
+            item=dict(id=9,name=path.name,size=5,state="starter")
+            existing=dict(id=1,tag_name=self.tag,draft=True,body=self.marker,prerelease=False,assets=[item])
+            good=dict(item,state="uploaded",digest="sha256:"+mod.sha256(path))
+            complete=dict(existing,assets=[good])
+            with patch.object(mod,"api",side_effect=[existing,None,good,complete,dict(complete,draft=False)]) as api:
+                mod.publish_draft(mod.REPO,self.tag,"0.2.1",self.marker,{path.name:path},existing)
+                self.assertEqual(api.call_args_list[1].args,(mod.REPO,"DELETE","releases/assets/9"))
+
 class GitTests(unittest.TestCase):
     def test_tag_snapshot_and_retry_without_main_commit(self):
         def git(cwd,*a):

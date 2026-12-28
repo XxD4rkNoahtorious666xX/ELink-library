@@ -9,6 +9,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -236,6 +239,117 @@ def verify_assets(release,files):
         if digest and digest.lower()!="sha256:"+sha256(p):
             raise ValueError(f"Release asset SHA-256 mismatch: {name}")
 
+class NoRedirect(HTTPRedirectHandler):
+    # Never forward the GitHub token to a different host.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def api(repo, method, endpoint, *, payload=None, asset=None):
+    """Use the release REST API and return its JSON response."""
+    if repo.casefold()!=REPO.casefold():
+        raise RuntimeError("Wrong repository for E-Link publication.")
+    if not endpoint.startswith("releases"):
+        raise ValueError("Unexpected GitHub API endpoint.")
+    host="uploads.github.com" if asset is not None else "api.github.com"
+    url=f"https://{host}/repos/{repo}/{endpoint}"
+    headers={
+        "Authorization":f"Bearer {os.environ['GH_TOKEN']}",
+        "Accept":"application/vnd.github+json",
+        "X-GitHub-Api-Version":"2022-11-28",
+        "User-Agent":"E-Link-Auto-Release",
+    }
+    data=None
+    if asset is not None:
+        url+="?"+urlencode({"name":asset.name})
+        data=asset.read_bytes()
+        headers["Content-Type"]="application/octet-stream"
+    elif payload is not None:
+        data=json.dumps(payload).encode("utf-8")
+        headers["Content-Type"]="application/json"
+    request=Request(url,data=data,headers=headers,method=method)
+    try:
+        with build_opener(NoRedirect()).open(request,timeout=120) as response:
+            raw=response.read()
+    except HTTPError as e:
+        # Don't expose credentials or request headers in CI logs.
+        try:
+            detail=json.loads(e.read()).get("message","")
+        except (ValueError,AttributeError):
+            detail=""
+        raise RuntimeError(f"GitHub API {method} {endpoint}: HTTP {e.code} {detail}") from None
+    except URLError:
+        raise RuntimeError(f"Connection failed for GitHub API {method} {endpoint}.") from None
+    return json.loads(raw) if raw else None
+
+def release_id(release):
+    value=release.get("id") if isinstance(release,dict) else None
+    if type(value) is not int or value<=0:
+        raise RuntimeError("GitHub did not return a valid release/asset ID.")
+    return value
+
+def confirm_draft(release,tag,marker,files,expected_id=None):
+    rid=release_id(release)
+    if (expected_id is not None and rid!=expected_id) or release.get("tag_name")!=tag or release.get("draft") is not True:
+        raise RuntimeError("Release is not the expected draft; refusing to modify it.")
+    if marker not in (release.get("body") or "").splitlines():
+        raise RuntimeError("Draft is not owned by this source; refusing to modify it.")
+    if set(a["name"] for a in release.get("assets",[]))-set(files):
+        raise RuntimeError("Draft contains unexpected assets; refusing to modify it.")
+    return rid
+
+def asset_matches(asset,path):
+    digest=asset.get("digest")
+    return (asset.get("state")=="uploaded" and asset.get("size")==path.stat().st_size
+            and isinstance(digest,str) and digest.lower()=="sha256:"+sha256(path))
+
+def publish_draft(repo,tag,version,marker,files,existing):
+    if existing is None:
+        draft=api(repo,"POST","releases",payload={
+            "tag_name":tag,
+            "name":f"Elektra E-Link {version}",
+            "body":f"{marker}\n\nCompiled Python wheels and versioned C++/Python source.",
+            "draft":True,
+            "prerelease":False,
+            "generate_release_notes":False,
+        })
+        rid=confirm_draft(draft,tag,marker,files)
+        print(f"Created draft release ID {rid} for {tag}.",flush=True)
+    else:
+        rid=confirm_draft(existing,tag,marker,files)
+        print(f"Resuming draft release ID {rid} for {tag}.",flush=True)
+    endpoint=f"releases/{rid}"
+
+    # Use the numeric ID directly, including when GitHub temporarily omits
+    # a new draft from the tag-based release listing.
+    def read_draft():
+        result=api(repo,"GET",endpoint)
+        confirm_draft(result,tag,marker,files,rid)
+        return result
+
+    for name,path in sorted(files.items()):
+        draft=read_draft()
+        previous=next((a for a in draft.get("assets",[]) if a["name"]==name),None)
+        if previous:
+            if asset_matches(previous,path):
+                print(f"Already uploaded: {name}",flush=True)
+                continue
+            # Only replace known-name assets in the confirmed owned draft.
+            api(repo,"DELETE",f"releases/assets/{release_id(previous)}")
+        uploaded=api(repo,"POST",endpoint+"/assets",asset=path)
+        if uploaded.get("name")!=name or uploaded.get("state")!="uploaded" or uploaded.get("size")!=path.stat().st_size:
+            raise RuntimeError(f"GitHub did not confirm upload: {name}")
+        if uploaded.get("digest") and not asset_matches(uploaded,path):
+            raise RuntimeError(f"Uploaded asset hash mismatch: {name}")
+        print(f"Uploaded: {name}",flush=True)
+    draft=read_draft()
+    verify_assets(draft,files)
+    final=api(repo,"PATCH",endpoint,payload={"draft":False,"make_latest":"true"})
+    if (release_id(final)!=rid or final.get("tag_name")!=tag or
+            final.get("draft") is not False or final.get("prerelease") is not False):
+        raise RuntimeError("Release publication could not be verified.")
+    verify_assets(final,files)
+    print(f"Published {tag}: https://github.com/{repo}/releases/tag/{tag}")
+
 def publish(version,artifact_dir):
     ver(version)
     repo,sha=validate_context()
@@ -260,31 +374,8 @@ def publish(version,artifact_dir):
     sums.write_text("".join(f"{sha256(path)}  {name}\n" for name,path in sorted(files.items())),encoding="utf-8")
     files[sums.name]=sums
     marker=f"ELink-Source: {sha}"
-    if existing:
-        if marker not in (existing.get("body") or "").splitlines():
-            raise RuntimeError("Existing draft is not an automated release of this source; refusing overwrite.")
-        if set(a["name"] for a in existing.get("assets",[]))-set(files):
-            raise RuntimeError("Existing draft contains unexpected assets; refusing overwrite.")
-    else:
-        gh("release","create",tag,"--repo",repo,"--verify-tag","--draft",
-           "--title",f"Elektra E-Link {version}","--notes",f"{marker}\n\nCompiled Python wheels and versioned C++/Python source.",
-           "--generate-notes")
-    # Only an owned draft can be retried, never clobber a published release.
-    draft=releases(repo).get(tag)
-    if not draft or not draft.get("draft") or marker not in (draft.get("body") or "").splitlines():
-        raise RuntimeError("Cannot confirm owned draft release.")
-    if set(a["name"] for a in draft.get("assets",[]))-set(files):
-        raise RuntimeError("Draft contains unexpected assets.")
-    gh("release","upload",tag,*[str(p) for p in files.values()],"--repo",repo,"--clobber")
-    draft=releases(repo).get(tag)
-    if not draft or not draft.get("draft"):raise RuntimeError("Draft state changed during upload.")
-    verify_assets(draft,files)
-    gh("release","edit",tag,"--repo",repo,"--draft=false","--latest")
-    final=releases(repo).get(tag)
-    if not final or final.get("draft") or final.get("prerelease"):
-        raise RuntimeError("Release publication could not be verified.")
-    verify_assets(final,files)
-    print(f"Published {tag}: https://github.com/{repo}/releases/tag/{tag}")
+    publish_draft(repo,tag,version,marker,files,existing)
+
 
 def main():
     p=argparse.ArgumentParser()
