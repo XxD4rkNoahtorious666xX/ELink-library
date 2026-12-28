@@ -3,6 +3,7 @@ name: Build E-Link
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -67,3 +68,49 @@ jobs:
       - name: Compile ESP32 library test
         working-directory: tests/esp32
         run: pio run
+
+  publish-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [python-wheels, cpp-desktop, esp32]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: elink-*
+          path: wheel-artifacts
+      - name: Collect and validate wheels
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          from zipfile import ZipFile
+          from email.parser import BytesParser
+          out = Path("release-wheels")
+          out.mkdir()
+          version = os.environ["GITHUB_REF_NAME"][1:]
+          for wheel in Path("wheel-artifacts").rglob("*.whl"):
+              with ZipFile(wheel) as z:
+                  metadata = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
+                  info = BytesParser().parsebytes(z.read(metadata))
+              if info["Version"] != version:
+                  raise SystemExit(f"{wheel.name}: package version {info['Version']} != tag {version}")
+              dest = out / wheel.name
+              if dest.exists():
+                  if hashlib.sha256(dest.read_bytes()).digest() != hashlib.sha256(wheel.read_bytes()).digest():
+                      raise SystemExit(f"Conflicting wheels: {wheel.name}")
+              else:
+                  shutil.copy2(wheel, dest)
+          if not list(out.glob("*.whl")):
+              raise SystemExit("No wheels built")
+      - name: Publish Release with compiled wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" release-wheels/*.whl --verify-tag --generate-notes
