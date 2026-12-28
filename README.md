@@ -6,6 +6,7 @@ programmeldinger går over TCP.
 
 ## Én felles implementasjon
 
+
 | Mappe | Ansvar |
 |---|---|
 | `src/` | Felles C++-kjerne: discovery, tilkobling, handshake, JSON, heartbeat, gjenoppkobling |
