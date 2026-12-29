@@ -1,208 +1,208 @@
-"""Lokale integrasjonstester. Kjør: python -m unittest -v test_elink"""
-import json
+"""Integration tests for native E-Link v0.3 / wire v2 on IPv4 LAN/loopback."""
+import os
 import socket
-import threading
+import struct
 import time
 import unittest
-
-from elink import ELink
+from elink import ELink, JSONLinesDecoder
 
 
 def free_port(kind):
-    with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
-def wait_for(condition, timeout=6):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def wait_for(condition, timeout=5):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
         if condition():
             return True
-        time.sleep(0.025)
+        time.sleep(0.015)
     return bool(condition())
 
 
-def new_link(name, udp_port, **kwargs):
-    defaults = dict(
-        network_broadcast_ip="127.255.255.255",
-        connect_port=free_port(socket.SOCK_STREAM),
-        search_port=udp_port,
-        broadcast_interval=0.15,
-        heartbeat_interval=0.25,
-        heartbeat_timeout=0.85,
-        handshake_timeout=1.2,
-    )
-    defaults.update(kwargs)
-    return ELink(name, **defaults)
+def new_link(name, udp_port, **kw):
+    config = dict(network_broadcast_ip="127.255.255.255",
+                  connect_port=free_port(socket.SOCK_STREAM), search_port=udp_port,
+                  broadcast_interval=0.12, connect_timeout=0.7, handshake_timeout=0.8,
+                  keepalive_idle=1, keepalive_interval=1, keepalive_count=3)
+    config.update(kw)
+    return ELink(name, **config)
 
 
-class ELinkTest(unittest.TestCase):
-    def test_discovery_send_and_reconnect(self):
-        udp_port = free_port(socket.SOCK_DGRAM)
-        a = new_link("Noah", udp_port)
-        b = new_link("Lars", udp_port)
-        a.add_connection("Lars")
+def hello(name):
+    data = name.encode()
+    return struct.pack(">4sBBH", b"ELNK", 2, 2, len(data)) + data
 
-        try:
-            b.start()
-            a.start()
-            self.assertTrue(wait_for(lambda: a.is_connected("Lars") and b.is_connected("Noah")))
-            self.assertTrue(a.send("Lars", {"command": "on", "pin": 23}))
-            self.assertEqual(b.receive(timeout=2), ("Noah", {"command": "on", "pin": 23}))
-            self.assertTrue(b.send("Noah", {"status": "på"}))
-            self.assertEqual(a.receive(timeout=2), ("Lars", {"status": "på"}))
 
-            # Gjensidig heartbeat holder en inaktiv forbindelse åpen.
-            time.sleep(1.4)
-            self.assertEqual(a.get_connections(), ["Lars"])
-            self.assertEqual(b.get_connections(), ["Noah"])
-            self.assertIsNone(a.receive(timeout=0.1))
+def read_exact(sock, n):
+    result = bytearray()
+    while len(result) < n:
+        part = sock.recv(n - len(result))
+        if not part:
+            raise EOFError("Peer disconnected")
+        result.extend(part)
+    return bytes(result)
 
-            # Frakobling og ny discovery gir automatisk gjenoppkobling.
-            b.stop()
-            self.assertTrue(wait_for(lambda: not a.is_connected("Lars")))
-            b.start()
-            self.assertTrue(wait_for(lambda: a.is_connected("Lars") and b.is_connected("Noah")))
-            self.assertTrue(a.send("Lars", {"after": "restart"}))
-            self.assertEqual(b.receive(timeout=2), ("Noah", {"after": "restart"}))
 
-            self.assertTrue(a.disconnect("Lars"))
-            self.assertTrue(wait_for(lambda: not b.is_connected("Noah")))
-            self.assertEqual(a.get_wanted_connections(), [])
-            self.assertFalse(a.send("Lars", {"x": 1}))
-        finally:
-            a.stop()
-            b.stop()
-        self.assertFalse(a.running)
+def read_stream(node, wanted, n, timeout=5):
+    result = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(result) < n:
+        item = node.receive(timeout=max(0, deadline-time.monotonic()))
+        if item is None:
+            raise TimeoutError("Stream truncated")
+        sender, data = item
+        if sender != wanted:
+            raise AssertionError(f"Unexpected sender {sender}")
+        result.extend(data)
+    return bytes(result)
+
+
+class TestELink(unittest.TestCase):
+    def pair(self, both=False, **kwargs):
+        udp = free_port(socket.SOCK_DGRAM)
+        a = new_link("A", udp, **kwargs)
+        b = new_link("B", udp, **kwargs)
+        a.add_connection("B")
+        if both:
+            b.add_connection("A")
+        self.addCleanup(a.stop)
+        self.addCleanup(b.stop)
+        b.start()
+        a.start()
+        self.assertTrue(wait_for(lambda: a.is_connected("B") and b.is_connected("A")))
+        return a,b
+
+    def test_discovery_binary_bidirectional(self):
+        a,b = self.pair()
+        payload = bytes(range(256))*20+b"\0\r\nELNK"
+        self.assertTrue(a.send("B",payload))
+        self.assertEqual(read_stream(b,"A",len(payload)),payload)
+        self.assertTrue(b.send("A",memoryview(payload[::-1])))
+        self.assertEqual(read_stream(a,"B",len(payload)),payload[::-1])
+        self.assertEqual(a.get_connections(),["B"])
+        self.assertEqual(a.get_wanted_connections(),["B"])
+        self.assertFalse(a.send("missing", b"no"))
+        with self.assertRaises(TypeError):
+            a.send("B", {"not":"bytes"})
 
     def test_both_want_connection(self):
-        udp_port = free_port(socket.SOCK_DGRAM)
-        a = new_link("Alpha", udp_port)
-        b = new_link("Beta", udp_port)
-        a.add_connection("Beta")
-        b.add_connection("Alpha")
+        a,b = self.pair(both=True)
+        time.sleep(0.6)
+        self.assertEqual(a.get_connections(),["B"])
+        self.assertEqual(b.get_connections(),["A"])
+        self.assertTrue(a.send("B",b"first"))
+        self.assertEqual(read_stream(b,"A",5),b"first")
+        self.assertTrue(b.send("A",b"second"))
+        self.assertEqual(read_stream(a,"B",6),b"second")
 
-        try:
-            a.start()
-            b.start()
-            self.assertTrue(wait_for(lambda: a.is_connected("Beta") and b.is_connected("Alpha")))
-            time.sleep(1.1)
-            self.assertEqual(a.get_connections(), ["Beta"])
-            self.assertEqual(b.get_connections(), ["Alpha"])
-            self.assertTrue(a.send("Beta", {"test": 1}))
-            self.assertEqual(b.receive(timeout=2), ("Alpha", {"test": 1}))
-            self.assertTrue(b.send("Alpha", {"test": 2}))
-            self.assertEqual(a.receive(timeout=2), ("Beta", {"test": 2}))
-        finally:
-            a.stop()
-            b.stop()
+    def test_large_binary_stream_with_backpressure(self):
+        a,b = self.pair(max_send_bytes=16384,max_receive_bytes=8192,max_receive_events=8)
+        data=os.urandom(2*1024*1024)+b"\0\xff\x00"
+        self.assertFalse(a.send("B",data)) # never partially queues oversized call
+        self.assertTrue(a.send("B",data[:8192]))
+        pos=8192
+        received=bytearray()
+        deadline=time.monotonic()+30
+        session=a.get_session("B")
+        # Deliberately pause app reads to fill receive queue.
+        time.sleep(0.25)
+        while len(received)<len(data) and time.monotonic()<deadline:
+            if pos<len(data):
+                chunk=data[pos:pos+8192]
+                if a.send("B",chunk,session=session):pos+=len(chunk)
+                elif not a.is_connected("B"):self.fail("Lost connection")
+            item=b.receive(timeout=0.02)
+            if item:
+                self.assertEqual(item[0],"A")
+                received.extend(item[1])
+        self.assertEqual(pos,len(data))
+        self.assertEqual(bytes(received),data)
 
-    def test_tcp_heartbeat_ignores_broadcast(self):
-        udp_port = free_port(socket.SOCK_DGRAM)
-        tcp_port = free_port(socket.SOCK_STREAM)
-        link = new_link("Server", udp_port, connect_port=tcp_port)
-        raw = socket.socket()
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        advertising = threading.Event()
-        advertising.set()
-        packet = json.dumps({
-            "protocol": "ELink", "version": 1, "type": "discovery",
-            "id": "Fake", "port": 45454,
-        }).encode()
+    def test_reconnect_session_events(self):
+        a,b=self.pair()
+        original=a.get_session("B")
+        self.assertIsNotNone(original)
+        event=a.receive_event(timeout=1)
+        self.assertEqual((event.kind,event.sender,event.session),("connected","B",original))
+        b.stop()
+        self.assertTrue(wait_for(lambda: not a.is_connected("B")))
+        event=a.receive_event(timeout=1)
+        self.assertEqual((event.kind,event.session),("disconnected",original))
+        b.start()
+        self.assertTrue(wait_for(lambda: a.is_connected("B") and b.is_connected("A")))
+        current=a.get_session("B")
+        self.assertNotEqual(original,current)
+        self.assertFalse(a.send("B",b"stale",session=original))
+        self.assertTrue(a.send("B",b"new",session=current))
+        self.assertEqual(read_stream(b,"A",3),b"new")
+        self.assertTrue(a.disconnect("B"))
+        self.assertEqual(a.get_wanted_connections(),[])
 
-        def broadcast_without_pong():
-            while advertising.is_set():
-                udp.sendto(packet, ("127.0.0.1", udp_port))
-                time.sleep(0.08)
-
-        thread = None
-        try:
-            link.start()
-            raw.connect(("127.0.0.1", tcp_port))
-            raw.sendall(b'{"protocol":"ELink","version":1,"type":"handshake","id":"Fake"}\n')
-            self.assertTrue(wait_for(lambda: link.is_connected("Fake")))
-            thread = threading.Thread(target=broadcast_without_pong)
-            thread.start()
-
-            # Fortsetter med UDP discovery, men svarer aldri på TCP-ping.
-            self.assertTrue(wait_for(lambda: not link.is_connected("Fake"), timeout=4))
-            self.assertTrue(advertising.is_set())
-        finally:
-            advertising.clear()
-            if thread:
-                thread.join()
-            udp.close()
-            raw.close()
-            link.stop()
+    def test_json_lines_optional(self):
+        a,b=self.pair()
+        self.assertTrue(a.send_json("B",{"text":"Bø 🐱"}))
+        self.assertTrue(a.send_json("B",{"n":2}))
+        decoder=JSONLinesDecoder()
+        values=[]
+        deadline=time.monotonic()+3
+        while len(values)<2 and time.monotonic()<deadline:
+            received=b.receive(timeout=0.2)
+            if received:values.extend(decoder.feed(received[1]))
+        self.assertEqual(values,[{"text":"Bø 🐱"},{"n":2}])
+        decoder=JSONLinesDecoder(20)
+        self.assertEqual(decoder.feed(b'{"x":'),[])
+        self.assertEqual(decoder.feed(b'1}\n{"y":2}\n'),[{"x":1},{"y":2}])
+        with self.assertRaises(ValueError):decoder.feed(b"x"*21)
 
     def test_tcp_heartbeat_without_any_udp_broadcast(self):
-        udp_port = free_port(socket.SOCK_DGRAM)
-        tcp_port = free_port(socket.SOCK_STREAM)
-        link = new_link("Server", udp_port, connect_port=tcp_port)
-        raw = socket.socket()
-        try:
-            link.start()
-            raw.connect(("127.0.0.1", tcp_port))
+        # CI's existing Windows filter uses this name. Wire v2 instead uses
+        # native keepalive and sends NO heartbeat bytes into the app stream.
+        tcp=free_port(socket.SOCK_STREAM)
+        node=new_link("Server",free_port(socket.SOCK_DGRAM),connect_port=tcp)
+        self.addCleanup(node.stop)
+        node.start()
+        with socket.create_connection(("127.0.0.1",tcp),timeout=3) as raw:
             raw.settimeout(2)
-            raw.sendall(b'{"protocol":"ELink","version":1,"type":"handshake","id":"Raw"}\n')
-            with raw.makefile("rb") as reader:
-                handshake = json.loads(reader.readline())
-                self.assertEqual(handshake["id"], "Server")
-                for _ in range(6):
-                    ping = json.loads(reader.readline())
-                    self.assertEqual(ping["type"], "ping")
-                    pong = {"protocol": "ELink", "version": 1, "type": "pong",
-                            "nonce": ping["nonce"]}
-                    raw.sendall((json.dumps(pong) + "\n").encode())
-                self.assertTrue(link.is_connected("Raw"))
-        finally:
-            raw.close()
-            link.stop()
+            self.assertEqual(read_exact(raw,len(hello("Server"))),hello("Server"))
+            h=hello("Raw")
+            raw.sendall(h[:3])
+            time.sleep(0.03)
+            payload=b"raw\x00payload\xff\nELNK"
+            # Last handshake bytes and payload intentionally coalesce.
+            raw.sendall(h[3:]+payload)
+            self.assertTrue(wait_for(lambda: node.is_connected("Raw")))
+            self.assertEqual(read_stream(node,"Raw",len(payload)),payload)
+            reply=bytes(range(256))
+            self.assertTrue(node.send("Raw",reply))
+            self.assertEqual(read_exact(raw,len(reply)),reply)
+            # No application framing or ping/pong bytes on the native wire.
+            raw.settimeout(1.5)
+            with self.assertRaises(socket.timeout):
+                raw.recv(1)
+            self.assertTrue(node.is_connected("Raw"))
 
-    def test_fragmented_tcp_frames_and_bad_json_discovery(self):
-        udp_port = free_port(socket.SOCK_DGRAM)
-        tcp_port = free_port(socket.SOCK_STREAM)
-        link = new_link("Server", udp_port, connect_port=tcp_port)
-        raw = socket.socket()
-        try:
-            link.start()
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                for packet in (b"garbage", b"[]", b'{"protocol":"ELink","version":1,"type":"discovery","id":[],"port":1}'):
-                    udp.sendto(packet, ("127.0.0.1", udp_port))
-
-            raw.connect(("127.0.0.1", tcp_port))
-            raw.sendall(b'{"protocol":"ELink","version":1,"type":"hand')
-            time.sleep(0.05)
-            raw.sendall(
-                b'shake","id":"Raw"}\n'
-                b'{"protocol":"ELink","version":1,"type":"message","data":{"n":1}}\n'
-                b'{"protocol":"ELink","version":1,"type":"message","data":{"n":2}}\n'
-            )
-            self.assertEqual(link.receive(timeout=2), ("Raw", {"n": 1}))
-            self.assertEqual(link.receive(timeout=2), ("Raw", {"n": 2}))
-        finally:
-            raw.close()
-            link.stop()
-
-    def test_stop_wakes_incomplete_handshake(self):
-        udp_port = free_port(socket.SOCK_DGRAM)
-        tcp_port = free_port(socket.SOCK_STREAM)
-        link = new_link("Server", udp_port, connect_port=tcp_port, handshake_timeout=30)
-        raw = socket.socket()
-        try:
-            link.start()
-            raw.connect(("127.0.0.1", tcp_port))
-            time.sleep(0.1)
-            start = time.monotonic()
-            link.stop()
-            self.assertLess(time.monotonic() - start, 2)
-            link.start()
-            self.assertTrue(link.running)
-        finally:
-            raw.close()
-            link.stop()
+    def test_invalid_handshake_and_stop(self):
+        tcp=free_port(socket.SOCK_STREAM)
+        node=new_link("Server",free_port(socket.SOCK_DGRAM),connect_port=tcp)
+        self.addCleanup(node.stop)
+        node.start()
+        with socket.create_connection(("127.0.0.1",tcp),timeout=2) as raw:
+            raw.settimeout(2)
+            read_exact(raw,len(hello("Server")))
+            raw.sendall(b"ELNK\x01\x02\x00\x03old")
+            try:
+                self.assertEqual(raw.recv(1),b"")
+            except ConnectionResetError:
+                pass  # closing with unread invalid handshake bytes may send RST
+        with socket.create_connection(("127.0.0.1",tcp),timeout=2) as raw:
+            raw.sendall(b"EL")
+            node.stop()
+            self.assertFalse(node.running)
+        self.assertTrue(node.start())
 
 
-if __name__ == "__main__":
+if __name__=="__main__":
     unittest.main()

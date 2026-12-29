@@ -20,9 +20,10 @@ public:
     bool is_connected(const std::string& id) const;
     std::vector<std::string> get_connections() const;
     std::vector<std::string> get_wanted_connections() const;
-    bool send(const std::string& id,const std::string& json);
+    std::optional<std::uint64_t> get_session(const std::string& id) const;
+    bool send(const std::string& id,std::string_view data,std::uint64_t session=0);
     std::optional<Message> receive();
-    std::size_t dropped_messages() const;
+    std::optional<Event> receive_event();
 private:
     ELink engine_;
     mutable std::mutex mutex_;

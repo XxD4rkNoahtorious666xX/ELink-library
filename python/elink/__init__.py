@@ -1,42 +1,72 @@
-"""Python API for the common native E-Link C++ engine."""
+"""E-Link 0.3: ID-based peer discovery and unframed TCP byte streams."""
 from __future__ import annotations
-import json
+
 import math
 import socket
 from time import monotonic, sleep
+from typing import NamedTuple
 from . import _native
 
-__all__ = ["ELink"]
+__all__ = ["ELink", "StreamEvent", "JSONLinesDecoder"]
+
+
+class StreamEvent(NamedTuple):
+    kind: str
+    sender: str
+    session: int
+    data: bytes
 
 
 def _valid_id(value):
-    return isinstance(value, str) and 0 < len(value) <= 128 and bool(value.strip()) and "\0" not in value
+    if not isinstance(value, str) or not 0 < len(value) <= 128 or not any(ord(c) > 32 for c in value) or "\0" in value:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 512
+    except UnicodeError:
+        return False
 
 
 def _ms(value):
-    if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 4294967:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 4294967:
         raise ValueError("Intervals must be positive and finite (seconds)")
     return max(1, round(value * 1000))
 
 
+def _int(value, low, high, name):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer between {low} and {high}")
+    return value
+
+
 class ELink:
-    """E-Link with automatic discovery and native C++ networking."""
+    """One E-Link node, with a background native TCP/discovery worker."""
 
     def __init__(self, elinkID: str, network_broadcast_ip: str = "255.255.255.255",
                  connect_port: int = 15000, search_port: int = 15001, *,
-                 broadcast_interval: float = 5, heartbeat_interval: float = 5,
-                 heartbeat_timeout: float = 15, connect_timeout: float = 2,
-                 handshake_timeout: float = 5):
+                 broadcast_interval: float = 5, connect_timeout: float = 2,
+                 handshake_timeout: float = 5, keepalive_idle: int = 5,
+                 keepalive_interval: int = 5, keepalive_count: int = 3,
+                 max_connections: int = 64, max_send_bytes: int = 1024 * 1024,
+                 max_receive_bytes: int = 4 * 1024 * 1024,
+                 max_receive_events: int = 2048):
         if not _valid_id(elinkID):
             raise ValueError("Invalid E-Link ID")
-        if any(type(p) is not int or not 1 <= p <= 65535 for p in (connect_port, search_port)):
-            raise ValueError("Ports must be integers between 1 and 65535")
+        _int(connect_port, 1, 65535, "connect_port")
+        _int(search_port, 1, 65535, "search_port")
         socket.inet_pton(socket.AF_INET, network_broadcast_ip)
+        _int(keepalive_idle, 1, 3600, "keepalive_idle")
+        _int(keepalive_interval, 1, 3600, "keepalive_interval")
+        _int(keepalive_count, 1, 100, "keepalive_count")
+        _int(max_connections, 1, 65535, "max_connections")
+        _int(max_send_bytes, 1, 2**31 - 1, "max_send_bytes")
+        _int(max_receive_bytes, 1, 2**31 - 1, "max_receive_bytes")
+        _int(max_receive_events, 3, 2**31 - 1, "max_receive_events")
         self.__id = elinkID
         self.__native = _native.create(
             elinkID, network_broadcast_ip, connect_port, search_port,
-            *map(_ms, (broadcast_interval, heartbeat_interval, heartbeat_timeout,
-                       connect_timeout, handshake_timeout))
+            _ms(broadcast_interval), _ms(connect_timeout), _ms(handshake_timeout),
+            keepalive_idle, keepalive_interval, keepalive_count, max_connections,
+            max_send_bytes, max_receive_bytes, max_receive_events,
         )
 
     @property
@@ -50,10 +80,6 @@ class ELink:
     @property
     def last_error(self):
         return _native.last_error(self.__native)
-
-    @property
-    def dropped_messages(self):
-        return _native.dropped(self.__native)
 
     def start(self):
         return _native.start(self.__native)
@@ -78,23 +104,34 @@ class ELink:
     def get_wanted_connections(self):
         return _native.wanted_connections(self.__native)
 
-    def send(self, elinkID: str, message: dict):
-        """True means accepted into the bounded native send queue."""
-        if not isinstance(message, dict):
-            raise TypeError("message must be a dict")
-        data = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        return _native.send(self.__native, elinkID, data)
+    def get_session(self, elinkID: str) -> int | None:
+        """Local session identifier; changes whenever the peer reconnects."""
+        return _native.session(self.__native, elinkID)
 
-    def receive(self, timeout: float | None = None):
-        """Wait for (sender, dict). None on timeout or stop."""
-        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
+    def send(self, elinkID: str, data: bytes | bytearray | memoryview, *,
+             session: int | None = None) -> bool:
+        """Queue all bytes or none. True is NOT a delivery receipt."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("data must be bytes, bytearray or memoryview; encode text or use send_json")
+        if session is not None:
+            _int(session, 1, 2**64 - 1, "session")
+        payload = data if isinstance(data, bytes) else bytes(data)
+        return _native.send(self.__native, elinkID, payload, 0 if session is None else session)
+
+    def send_json(self, elinkID: str, value, *, session: int | None = None) -> bool:
+        """Optional application-level UTF-8 JSON Lines (one LF per value)."""
+        import json
+        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+        return self.send(elinkID, payload, session=session)
+
+    def _wait(self, method, timeout):
+        if timeout is not None and (not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0):
             raise ValueError("timeout must be non-negative and finite")
         deadline = None if timeout is None else monotonic() + timeout
         while True:
-            result = _native.receive(self.__native)
+            result = method(self.__native)
             if result is not None:
-                sender, data = result
-                return sender, json.loads(data)
+                return result
             if not self.running:
                 return None
             remaining = 0.01 if deadline is None else min(0.01, deadline - monotonic())
@@ -102,9 +139,44 @@ class ELink:
                 return None
             sleep(remaining)
 
+    def receive(self, timeout: float | None = None) -> tuple[str, bytes] | None:
+        """Return arbitrary stream chunk; None on timeout/stop. Skips events."""
+        return self._wait(_native.receive, timeout)
+
+    def receive_event(self, timeout: float | None = None) -> StreamEvent | None:
+        """Read connected/data/disconnected events from the same receive queue."""
+        result = self._wait(_native.receive_event, timeout)
+        return None if result is None else StreamEvent(*result)
+
     def __enter__(self):
         self.start()
         return self
 
     def __exit__(self, *args):
         self.stop()
+
+
+class JSONLinesDecoder:
+    """Optional per-stream parser. Use one instance per peer session."""
+    def __init__(self, max_line_bytes: int = 1024 * 1024):
+        self.max_line_bytes = _int(max_line_bytes, 1, 2**31 - 1, "max_line_bytes")
+        self._buffer = bytearray()
+
+    def reset(self):
+        self._buffer.clear()
+
+    def feed(self, data: bytes):
+        import json
+        values = []
+        # Parse incrementally; a TCP chunk may contain partial or several lines.
+        parts = data.split(b"\n")
+        for index, part in enumerate(parts):
+            if len(self._buffer) + len(part) > self.max_line_bytes:
+                self.reset()
+                raise ValueError("JSON line exceeds maximum length")
+            self._buffer.extend(part)
+            if index != len(parts) - 1:
+                raw = bytes(self._buffer)
+                self.reset()
+                values.append(json.loads(raw.decode("utf-8")))
+        return values

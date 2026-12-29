@@ -1,65 +1,35 @@
-"""Eksempel: start én eller flere E-Link-enheter.
-
-PC 1: python -m elink Noah Lars
-PC 2: python -m elink Lars
-Samme PC: bruk forskjellige --connect-port.
-"""
+"""Minimal raw stream CLI demonstration."""
 import argparse
-import logging
 from time import monotonic
-
 from . import ELink
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Test E-Link")
-    parser.add_argument("id", help="Egen E-Link-ID")
-    parser.add_argument("wanted", nargs="*", help="ID-er å koble til")
+    parser = argparse.ArgumentParser(description="Test E-Link TCP byte streams")
+    parser.add_argument("id")
+    parser.add_argument("wanted", nargs="*")
     parser.add_argument("--connect-port", type=int, default=15000)
     parser.add_argument("--search-port", type=int, default=15001)
     parser.add_argument("--broadcast-ip", default="255.255.255.255")
     args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s; [%(threadName)s] %(message)s",
-        datefmt="%H:%M:%S",
-    )
-
-    elink = ELink(
-        args.id,
-        network_broadcast_ip=args.broadcast_ip,
-        connect_port=args.connect_port,
-        search_port=args.search_port,
-    )
-
-    for elinkID in args.wanted:
-        elink.add_connection(elinkID)
-
+    node = ELink(args.id, network_broadcast_ip=args.broadcast_ip,
+                 connect_port=args.connect_port, search_port=args.search_port)
+    for target in args.wanted:
+        node.add_connection(target)
     try:
-        with elink:
+        with node:
+            print(f"E-Link started: {node.elinkID}")
             next_message = monotonic()
-            print(f"E-Link started: {elink.elinkID}")
-            previous = []
-            while elink.running:
-                peers = elink.get_connections()
-                for peer in sorted(set(peers) - set(previous)):
-                    print(f"Connected to {peer}")
-                for peer in sorted(set(previous) - set(peers)):
-                    print(f"Disconnected from {peer}")
-                previous = peers
-                received = elink.receive(timeout=0.5)
-                if received is not None:
-                    sender, message = received
-                    print(f"Fra {sender}: {message}")
-
+            while node.running:
+                event = node.receive_event(timeout=0.2)
+                if event:
+                    if event.kind == "data":
+                        print(f"{event.sender}: {event.data!r}")
+                    else:
+                        print(f"{event.kind}: {event.sender} (session {event.session})")
                 if monotonic() >= next_message:
-                    for peer in elink.get_connections():
-                        elink.send(peer, {"text": f"Hei fra {elink.elinkID}!"})
+                    for peer in node.get_connections():
+                        node.send(peer, f"Hei fra {node.elinkID}!\n".encode())
                     next_message = monotonic() + 5
     except KeyboardInterrupt:
-        print("E-Link avsluttet.")
-
-
-if __name__ == "__main__":
-    main()
+        pass
