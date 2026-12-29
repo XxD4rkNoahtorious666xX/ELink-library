@@ -1,0 +1,25 @@
+name: Test E-Link macOS (optional)
+
+# Manual, independent of Build E-Link and release publication.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: elink-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp-macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure C++ library
+        run: cmake -S . -B build
+      - name: Build C++ library
+        run: cmake --build build --config Release
+      - name: Run C++ tests
+        run: ctest --test-dir build -C Release --output-on-failure

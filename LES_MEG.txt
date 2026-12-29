@@ -1,24 +1,35 @@
-E-Link — rettelse av automatisk Release-publisering
-=================================================
+E-Link – uavhengig macOS-bygging
+================================
 
-Pakk ut scripts/ og tests/ i roten av ELink-library, og erstatt de to
-eksisterende filene. Ikke endre .github/workflows/build.yml.
+Pakk ut ZIP-filen i roten av ELink-library. Erstatt eksisterende
+.github/workflows/build.yml. Den andre workflowen, build-macos.yml,
+legges til automatisk ved utpakking.
 
-I PowerShell, fra roten av ditt ELink-library-repository:
+Hovedworkflowen beholder eksisterende automatisk versjonsvalg og
+publisering. Den bygger 9 native Python-wheels (Windows 3.9–3.13 og
+Linux 3.10–3.13), tester desktop-C++ på Windows/Linux og kompilerer
+ESP32-testen. Publish-release avhenger fortsatt av de obligatoriske
+jobbene, men ingen av dem krever en macOS-runner.
 
-git add scripts/auto_release.py tests/test_auto_release.py
-git commit -m "Fix E-Link release publication"
+macOS C++-bygg og CTest ligger i en separat, manuell workflow.
+Den har ingen tilgang til release-publisering. Start den ved behov:
+GitHub -> Actions -> Test E-Link macOS (optional) -> Run workflow.
+
+Hvis en eksisterende Build E-Link-kjøring fortsatt venter på macOS,
+avbryt den gamle kjøringen først (dersom den ikke allerede publiserer).
+En ventende kjøring kan ellers holde på concurrency-gruppen som
+den nye hovedworkflowen bruker.
+
+Fra repositoryets rot i PowerShell:
+git add .github/workflows/build.yml .github/workflows/build-macos.yml
+git commit -m "Separate optional macOS test from E-Link release"
 git push origin main
 
-GitHub Actions bygger, tester, velger neste ledige versjon og publiserer
-automatisk. Eventuelt gammelt utkast/tag fra 0.2.0 beholdes; ingen manuell
-sletting eller versjonsendring er nødvendig.
+Ingen endring i scripts/auto_release.py, bibliotekets kildekode,
+versjonsnummer eller wheel-matrisen er nødvendig. Hvis du bruker
+branch protection/required status checks, kontroller at den gamle
+macOS-matrisestatusen ikke fremdeles er påkrevd.
 
-Endring: Release opprettes via REST API. ID-en fra opprettelsen brukes
-til kontroll, filopplasting og publisering. Eksisterende ferdige Releases
-overskrives ikke. Automatisk genererte release notes er slått av for å
-beholde eierskapsmarkøren som en eksakt linje i beskrivelsen.
-
-Lokal test: python -m unittest discover -s tests -p test_auto_release.py
-14 tester bestått, inkludert simulert GitHub API og lokalt Git-repository.
-Ikke testet mot GitHub live.
+Tilpasset siste tilgjengelige automatiske publiseringsworkflow.
+YAML og avhengigheter er validert lokalt. Ny GitHub Actions-kjøring
+er ikke utført fra dette miljøet.
