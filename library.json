@@ -1,6 +1,6 @@
 {
   "name": "Elektra-ELink",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "E-Link binary discovery and raw TCP stream engine",
   "frameworks": ["arduino"],
   "platforms": ["espressif32"],
