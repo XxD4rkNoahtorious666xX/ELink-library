@@ -1,206 +1,469 @@
-# Elektra E-Link 0.3.0
+# E-Link – brukermanual
 
-E-Link er et generelt TCP-kommunikasjonsbibliotek med automatisk oppdagelse og tilkobling via ID. Det kan brukes til å kommunisere mellom Python-, desktop-C++- og ESP32-programmer uten faste IP-adresser eller en sentral server.
+**For Python, C++ og ESP32 · E-Link 0.3-serien**
 
-**Protokollversjon 2 er ikke kompatibel med tidligere E-Link.** Oppdater begge sider. Ingen JSON-fallback er inkludert.
+E-Link er Elektras kommunikasjonsbibliotek for programmer og enheter som skal kommunisere med hverandre over et lokalt nettverk. Biblioteket gir hver deltaker en unik **E-Link-ID** og sørger for at deltakerne finner hverandre og etablerer TCP-tilkoblinger. Programmet trenger normalt ikke å kjenne IP-adressen til den andre enheten.
 
-## Funksjoner
+Denne manualen beskriver det nye, bytes-baserte biblioteket, med utgangspunkt i kildekoden til 0.3.0. Bruk samme protokollgenerasjon på alle enhetene; den eldre JSON-baserte 0.2-serien er ikke kompatibel.
 
-- Binær UDP-broadcast: ID, IP (fra UDP-avsenderen) og TCP-port.
-- Automatisk tilkobling til ønskede ID-er.
-- Direkte, toveis og uinnrammet TCP-strøm etter binær ID-handshake.
-- Native TCP-keepalive og automatisk gjenoppkobling etter brudd.
-- Mottak av tekst, vilkårlige binærdata og filer, der applikasjonen velger format.
-- Begrensede buffere med TCP-flytkontroll i stedet for å droppe bytes.
-- Tilkoblingshendelser og sesjons-ID for å oppdage brudd i en pågående overføring.
+## Innhold
 
-TCP er en kontinuerlig bytestrøm. Ett send-kall kan deles over flere mottakskall; flere sendinger kan komme samlet. Det er applikasjonen som bestemmer grenser, metadata, kommandoer, kvitteringer og eventuell kryptering.
+1. [Hva gjør E-Link?](#1-hva-gjør-e-link)
+2. [Slik fungerer nettverket](#2-slik-fungerer-nettverket)
+3. [Installasjon](#3-installasjon)
+4. [Kom i gang](#4-kom-i-gang)
+5. [Bruk i et Python-program](#5-bruk-i-et-python-program)
+6. [Tekst, kommandoer og JSON](#6-tekst-kommandoer-og-json)
+7. [Binærdata og filoverføring](#7-binærdata-og-filoverføring)
+8. [Bruk på ESP32](#8-bruk-på-esp32)
+9. [Tilkoblinger og feilhåndtering](#9-tilkoblinger-og-feilhåndtering)
+10. [Funksjonsoversikt](#10-funksjonsoversikt)
+11. [Nettverksinnstillinger og feilsøking](#11-nettverksinnstillinger-og-feilsøking)
 
-## Installering
+## 1. Hva gjør E-Link?
 
-Python-pakken heter elektra-elink og importen elink. Installer en native wheel som passer til plattform, arkitektur og CPython-versjon:
+E-Link kan brukes når to eller flere programmer, PC-er eller mikrokontrollere skal utveksle informasjon. Tenk på det som TCP med automatisk oppdagelse og tilkobling via navn.
 
-```powershell
-python -m pip install .\elektra_elink-0.3.0-cp312-cp312-win_amd64.whl
+| E-Link håndterer | Programmet ditt håndterer |
+|---|---|
+| Oppdagelse av enheter med UDP-broadcast | Hva en kommando betyr |
+| Kobling mellom E-Link-ID og nettverksadresse | Formatet på data som sendes |
+| Opprettelse av TCP-forbindelser | Hvor en melding eller fil begynner og slutter |
+| Toveis kommunikasjon på samme forbindelse | Hva mottakeren skal gjøre med dataene |
+| Automatisk gjentilkobling til ønskede enheter | Kvittering, filnavn og gjenopptak av avbrutt overføring |
+| Oversikt over aktive og ønskede forbindelser | Visning og behandling av enhetsstatus |
+
+**E-Link bestemmer ikke innholdet i kommunikasjonen.** Du kan sende tekst, boolske verdier kodet som bytes, JSON, sensorverdier, bilder, lydfiler og andre binærdata. JSON er bare ett mulig format.
+
+### Eksempler i Elektra-systemet
+
+- EKS Client finner EKS Server uten å ha serverens IP-adresse lagret i konfigurasjonen.
+- En RFID-leser på ESP32 sender en kort-ID til EKS Server, som velger en sang eller utfører en handling.
+- Et knappetrykk på en ESP32 sendes til en annen ESP32 som styrer en utgang.
+- EKS Server sender en kommando til Elektra Light Controller.
+- Et PC-program sender en MP3-fil til et annet program som skal lagre den.
+
+Dette er eksempler på hva programmer kan implementere med biblioteket. E-Link selv inneholder ikke musikkavspilling, GPIO-mapping eller lysstyring.
+
+## 2. Slik fungerer nettverket
+
+```mermaid
+flowchart LR
+    A["EKS Client"] <-->|TCP / bytes| B["EKS-Server"]
+    C["ESP32-RFID"] <-->|TCP / bytes| B
+    D["ESP32-Lys"] <-->|TCP / bytes| B
+    A -.-> U["UDP-broadcast: enheter annonserer ID og TCP-port"]
+    B -.-> U
+    C -.-> U
+    D -.-> U
 ```
 
-Alternativt fra repositoryets rot med en C++17-kompilator:
+1. Hver deltaker starter E-Link med sin egen unike ID.
+2. Biblioteket annonserer ID og lokal TCP-port via UDP-broadcast.
+3. Andre E-Link-deltakere kan finne IP-adressen og porten ved å lytte på den samme UDP-søkeporten.
+4. Når en deltaker har registrert en ønsket forbindelse med `add_connection()`, prøver E-Link å koble til vedkommende.
+5. Etter en intern identifikasjon over TCP kan begge ender sende og motta bytes.
+6. Hvis forbindelsen brytes, prøver biblioteket på nytt for ID-er som fortsatt er registrert som ønsket.
+
+Det trengs ingen sentral E-Link-server. En EKS-server kan være en sentral deltaker fordi programmet har den rollen, ikke fordi E-Link krever det.
+
+**Viktig:** Alle deltakere må være på et nettverk der UDP-broadcast når frem, normalt samme lokale subnett. ID-er skiller mellom store og små bokstaver og må være unike.
+
+## 3. Installasjon
+
+### Python på PC
+
+Last ned en passende wheel-fil fra [E-Link-repositoriet på GitHub](https://github.com/XxD4rkNoahtorious666xX/ELink-library/releases), dersom wheels er publisert for din plattform.
+
+En wheel inneholder den kompilerte C++-delen og Python-grensesnittet. Du trenger ikke selv å programmere i C++ for å bruke den.
+
+| Del av filnavn | Betydning |
+|---|---|
+| `cp311` | CPython 3.11 |
+| `cp312` | CPython 3.12 |
+| `cp313` | CPython 3.13 |
+| `win_amd64` | 64-bits Windows (x86-64) |
+| `macosx_..._arm64` | Mac med Apple Silicon |
+| `macosx_..._x86_64` | Intel-Mac |
+| `macosx_..._universal2` | Mac med begge arkitekturer |
+| `manylinux_...` | Linux; velg også riktig prosessorarkitektur |
+
+Velg en faktisk publisert fil med riktig versjon, Python-versjon, operativsystem og arkitektur.
+
+**Windows, PowerShell:**
 
 ```powershell
-python -m pip install .
-python -m pip wheel --no-deps . --wheel-dir dist
+py -0p
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
 ```
 
-## Hurtigstart i Python
+Installer deretter wheel-filen. Lim inn den fullstendige stien til filen, inkludert `.whl`:
 
-Mottaker:
+```powershell
+$wheel = Read-Host "Full sti til wheel-filen (inkludert .whl)"
+.\.venv\Scripts\python.exe -m pip install "$wheel"
+.\.venv\Scripts\python.exe -c "from elink import ELink; print('E-Link OK')"
+```
+
+**macOS og Linux:**
+
+```bash
+python3 --version
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+```
+
+Kjør så `python -m pip install /sti/til/fil.whl` med den faktiske wheel-stien. Test med:
+
+```bash
+python -c "from elink import ELink; print('E-Link OK')"
+```
+
+Pakken heter `elektra-elink`, mens den importeres som `elink`. Versjon og installasjonssted vises med `python -m pip show elektra-elink` i riktig virtuelt miljø.
+
+Hvis det ikke finnes en wheel til din plattform, kan kildekoden bygges med `python -m pip install .` fra roten av repositoriet, forutsatt at C++17-kompilator og nødvendige byggeavhengigheter er installert.
+
+For ESP32 brukes C++-biblioteket direkte. Se [kapittel 8](#8-bruk-på-esp32).
+
+## 4. Kom i gang
+
+Det raskeste er å teste bibliotekets innebygde kommandolinjeverktøy. Åpne to terminaler der E-Link er installert, eventuelt på to forskjellige PC-er på samme nett.
+
+**Terminal 1 – mottaker:**
+
+```bash
+python -m elink EKS-Server --search-port 25001 --connect-port 15000
+```
+
+**Terminal 2 – klient:**
+
+```bash
+python -m elink EKS-Client EKS-Server --search-port 25001 --connect-port 15002
+```
+
+På Windows kan du bruke `.\.venv\Scripts\python.exe` i stedet for `python` dersom miljøet ikke er aktivert.
+
+Begge skal etter noen sekunder vise at forbindelsen er opprettet og begynne å utveksle testtekst. Stopp med Ctrl+C. Prøv deretter å starte serveren igjen for å se automatisk gjentilkobling.
+
+Eksemplene i denne manualen bruker UDP-port **25001**. Standardverdien i biblioteket er **15001**. Du kan bruke begge, men velg samme søkeport på alle deltakerne. TCP-portene kan være ulike; på samme PC må de være ulike hvis flere instanser kjører samtidig.
+
+**Tips:** To PC-er på samme lokalnett er den mest representative testen. På én PC kan håndteringen av lokale broadcasts variere mellom operativsystemer. På Linux kan du prøve å legge til `--broadcast-ip 127.255.255.255` i begge kommandoene for en lokal test.
+
+## 5. Bruk i et Python-program
+
+Følgende to skript er en minimal, fungerende start. De bruker E-Link til å finne hverandre uten konfigurerte IP-adresser.
+
+### Server – motta data
+
+Lagre som `server.py`:
 
 ```python
 from elink import ELink
 
-with ELink("EKS-Server", search_port=15001) as node:
+node = ELink("EKS-Server", search_port=25001, connect_port=15000)
+
+with node:
+    print("Serveren er klar")
     while node.running:
         result = node.receive(timeout=1)
         if result is not None:
             sender, data = result
-            print(sender, data)  # bytes
-            node.send(sender, b"OK")
+            print(f"Fra {sender}: {data!r}")
 ```
 
-Avsender:
+### Klient – send data
+
+Lagre som `client.py`:
 
 ```python
 from elink import ELink
-from time import monotonic, sleep
+from time import sleep
 
-node = ELink("PC-01", search_port=15001, connect_port=15002)
+node = ELink("EKS-Client", search_port=25001, connect_port=15002)
 node.add_connection("EKS-Server")
 
 with node:
-    deadline = monotonic() + 15
-    while node.running and not node.is_connected("EKS-Server"):
-        if monotonic() >= deadline:
-            raise TimeoutError("Fant ikke serveren")
-        sleep(0.05)
+    while node.running:
+        if node.is_connected("EKS-Server"):
+            if node.send("EKS-Server", b"Hei fra klienten!\n"):
+                print("Data lagt i sendekø")
+        else:
+            print("Venter på EKS-Server")
 
-    session = node.get_session("EKS-Server")
-    if session is None or not node.send("EKS-Server", b"Hello", session=session):
-        raise RuntimeError("Ikke tilkoblet eller full sendekø")
-
-    # Et virkelig program må samle svaret etter sitt eget format.
-    print(node.receive(timeout=5))
+        # Fjern mottatte data/hendelser fra køen.
+        result = node.receive(timeout=0)
+        if result is not None:
+            print(result)
+        sleep(2)
 ```
 
-Search port må være lik for enheter som skal oppdage hverandre. Connect port er lokal TCP-lytteport, og må normalt være unik for flere instanser på samme PC. ID må være unik. Det holder at én av partene ønsker en forbindelse; forbindelsen er toveis. UDP-broadcast påvirkes av subnett, brannmur og Wi-Fi-klientisolasjon.
+Kjør `python server.py` i én terminal og `python client.py` i en annen. De kan også startes i motsatt rekkefølge.
 
-## Python API
+### Hva skjer i koden?
+
+- `ELink("EKS-Client")` gir programmet sin egen ID.
+- `add_connection("EKS-Server")` forteller E-Link hvem programmet ønsker kontakt med. Funksjonen venter ikke på forbindelsen.
+- `with node:` starter biblioteket og stopper det når blokken avsluttes.
+- `is_connected()` forteller om forbindelsen er aktiv akkurat nå.
+- `send()` legger bytes i en sendekø. `True` betyr at alle bytes ble akseptert i køen, **ikke** at mottakeren har behandlet dem.
+- `receive(timeout=1)` venter inntil ett sekund på data. Den returnerer avsender-ID og en vilkårlig del av datastrømmen, eller `None`.
+
+Python-versjonen håndterer nettverket i bakgrunnen. I et GUI kan du bruke en mottakertråd, eller jevnlig hente data med `receive_event(timeout=0)` fra en timer. Ikke bruk en blokkerende mottaksfunksjon direkte i GUI-tråden.
+
+## 6. Tekst, kommandoer og JSON
+
+### Tekst og enkle verdier
+
+Send bytes direkte:
 
 ```python
-ELink(
-    elinkID,
-    network_broadcast_ip="255.255.255.255",
-    connect_port=15000,
-    search_port=15001,
-    *,
-    broadcast_interval=5,
-    connect_timeout=2,
-    handshake_timeout=5,
-    keepalive_idle=5,
-    keepalive_interval=5,
-    keepalive_count=3,
-    max_connections=64,
-    max_send_bytes=1024 * 1024,
-    max_receive_bytes=4 * 1024 * 1024,
-    max_receive_events=2048,
-)
+node.send("EKS-Server", b"START")
+node.send("EKS-Server", b"\x01")  # Eksempel på sann (1)
+node.send("EKS-Server", b"\x00")  # Eksempel på usann (0)
+node.send("EKS-Server", "ÆØÅ".encode("utf-8"))
 ```
 
-Tidsverdier i sekunder; keepalive-idle/intervall er positive heltall (1–3600), count 1–100.
+Disse linjene viser alternative dataformater. Avsender og mottaker må være enige om formatet; ikke bland dem i én datastrøm uten å definere hvordan de skal tolkes.
 
-| Metode | Retur / effekt |
+### TCP er en strøm, ikke en meldingskø
+
+Hvis du sender tekst to ganger, kan mottakeren få begge delene samtidig, eller få én del fordelt på flere mottak. For eksempel:
+
+| Avsender | Mulig mottak |
 |---|---|
-| start() | True ved vellykket oppstart; False hvis allerede aktiv; OSError ved normal oppstartsfeil |
-| stop() | Lukker sockets, stopper worker og tømmer mottaks-/sendekøer; ønskede ID-er beholdes |
-| add_connection(id) | Legger til ønsket ID; asynkron tilkobling ved discovery |
-| disconnect(id) | Fjerner ønsket ID og lukker aktive/pågående forbindelser |
-| is_connected(id) | True når TCP og ID-handshake er fullført |
-| get_connections() | Sortert liste med aktive ID-er |
-| get_wanted_connections() | Sortert liste med ønskede ID-er |
-| get_session(id) | Lokal sesjons-ID (heltall), eller None; endres ved ny forbindelse |
-| send(id, data, *, session=None) | Køer alle bytes eller ingen; True betyr lokal køaksept, ikke leveranse |
-| receive(timeout=None) | (sender, bytes) eller None ved timeout/stopp |
-| receive_event(timeout=None) | StreamEvent(kind, sender, session, data) eller None |
-| send_json(id, value, *, session=None) | Valgfri JSON Lines-helper, ikke transportprotokoll |
+| `b"START\n"`, deretter `b"STOPP\n"` | `b"START\nSTOPP\n"` |
+| Samme to sendinger | `b"STA"`, deretter `b"RT\nST"`, deretter `b"OPP\n"` |
 
-Egenskaper: elinkID, running, last_error. Timeout=0 poller uten venting; None venter til data eller stopp. Python har en native bakgrunnstråd.
+For tekstkommandoer er det ofte enklest å avslutte hver kommando med linjeskift (`\n`). Mottakeren samler bytes til en hel linje foreligger. Dekod UTF-8 først når hele teksten er samlet.
 
-send godtar bytes, bytearray og memoryview. False betyr ikke tilkoblet, sesjon endret eller full sendebuffer (inkl. hvis data er større enn køgrensen). Ingen delvis aksept. Send i mindre biter ved store filer. True bekrefter ikke levering; vent på egen applikasjonskvittering og ikke stopp instansen umiddelbart etter køing.
+### JSON som valgfri hjelpefunksjon
 
-### Hendelser
+JSON passer godt når du vil sende flere verdier i én kommando. Python-biblioteket har en hjelpefunksjon som legger til linjeskift etter hvert JSON-objekt (JSON Lines):
 
 ```python
-while node.running:
-    event = node.receive_event(timeout=1)
-    if event is not None:
-        print(event.kind, event.sender, event.session, event.data)
+ok = node.send_json("EKS-Server", {
+    "command": "spill_sang",
+    "song": "velkommen.mp3",
+    "volume": 60
+})
 ```
 
-kind er connected, data eller disconnected; data er tomme bytes ved livssyklushendelser. Etter gjenoppkobling har forbindelsen en ny lokal session. Bruk send(..., session=...) for å unngå at en ufullstendig overføring fortsetter på en ny forbindelse.
+Feltnavnene er bare et eksempel. EKS Server må selv implementere hva kommandoen betyr.
 
-receive og receive_event forbruker samme kø. Velg én metode per instans; receive skipper livssyklushendelser. Bruk receive_event ved filoverføring og andre tilstandsfulle protokoller. En instans som bare sender bør også drenere køen regelmessig. stop tømmer køen uten å levere avslutningshendelser.
-
-### Tekst, bytes og valgfri JSON
+Et komplett Python-program som tar imot JSON-kommandoer:
 
 ```python
-node.send("EKS-Server", "Hei".encode("utf-8"))
-node.send("EKS-Server", b"\x00\xff\r\n")
-node.send_json("EKS-Server", {"command": "spill_sang"})
-```
+from elink import ELink, JSONLinesDecoder
 
-send_json serialiserer til UTF-8 JSON etterfulgt av LF. Det er en valgfri konvensjon på applikasjonsnivå. Bruk én JSONLinesDecoder per peer/sesjon:
-
-```python
-from elink import JSONLinesDecoder
+node = ELink("EKS-Server", search_port=25001, connect_port=15000)
 decoders = {}
-while node.running:
-    event = node.receive_event(timeout=1)
-    if event is None:
-        continue
-    key = (event.sender, event.session)
-    if event.kind == "connected":
-        decoders[key] = JSONLinesDecoder()
-    elif event.kind == "data":
-        for value in decoders[key].feed(event.data):
-            print(value)
-    elif event.kind == "disconnected":
-        decoders.pop(key, None)
+
+with node:
+    while node.running:
+        event = node.receive_event(timeout=1)
+        if event is None:
+            continue
+
+        key = (event.sender, event.session)
+
+        if event.kind == "connected":
+            print("Tilkoblet:", event.sender)
+            decoders[key] = JSONLinesDecoder()
+
+        elif event.kind == "disconnected":
+            decoders.pop(key, None)
+            print("Frakoblet:", event.sender)
+
+        elif event.kind == "data":
+            decoder = decoders.setdefault(key, JSONLinesDecoder())
+            try:
+                for command in decoder.feed(event.data):
+                    print(f"Fra {event.sender}: {command}")
+                    # Her kan programmet utføre kommandoen.
+            except ValueError:
+                print("Ugyldig JSON fra", event.sender)
+                # Avbryt strømmen for å unngå tvetydig tolkning.
+                decoders.pop(key, None)
+                node.disconnect(event.sender)
 ```
 
-Decoderens standardgrense er 1 MiB per linje. Ikke bland JSON Lines og rå filbytes i samme strøm uten å definere en egen protokoll som skiller dem.
+Bruk samme klient som i kapittel 5, men bytt ut `node.send(...)` med `node.send_json(...)`. JSON-mottakeren håndterer oppdeling og sammenslåing av TCP-data og har en egen parser for hver forbindelse.
 
-### Eksempel: sende en MP3 eller annen fil
+På C++-siden kan programmet generere samme JSON-format selv, med ett linjeskift etter hvert objekt. Det er ikke et krav å installere et JSON-bibliotek for å bruke E-Link.
 
-Et mulig applikasjonsformat er 8 bytes filstørrelse i big-endian etterfulgt av nøyaktig så mange rå filbytes. Dette er ikke en E-Link-meldingstype, bare et forslag til filprotokoll.
+## 7. Binærdata og filoverføring
+
+E-Link kan transportere alle byteverdier fra 0 til 255, inkludert nullbytes. Dette gjør det mulig å overføre f.eks. MP3, bilder, måledata og egen binærprotokoll.
 
 ```python
-import os
-import struct
-from time import monotonic, sleep
-
-def queue_file(node, peer, path):
-    session = node.get_session(peer)
-    if session is None:
-        raise ConnectionError("Ikke tilkoblet")
-
-    def queue(data):
-        deadline = monotonic() + 10
-        while not node.send(peer, data, session=session):
-            if node.get_session(peer) != session:
-                raise ConnectionError("TCP-sesjonen ble brutt")
-            if monotonic() >= deadline:
-                raise TimeoutError("Sendekøen er full")
-            sleep(0.01)
-
-    with open(path, "rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        queue(struct.pack(">Q", size))
-        remaining = size
-        while remaining:
-            block = f.read(min(4096, remaining))
-            if not block:
-                raise EOFError("Filen endret seg under overføring")
-            queue(block)
-            remaining -= len(block)
-    # Alle bytes er køet, IKKE nødvendigvis levert.
-    # Behold forbindelsen og vent på egen mottakerkvittering.
-    return session
+node.send("EKS-Server", bytes([0, 1, 255, 10]))
 ```
 
-Mottakeren samler først 8 bytes, validerer lengden mot egen filgrense og skriver nøyaktig dette antallet bytes til en midlertidig fil. En mottakschunk kan inneholde både lengdefelt og filbytes. Knytt parserens tilstand til sender og session; ved brudd forkastes ufullstendig fil. Bekreft ferdig verifisert fil med egen kvittering. Ikke la flere tråder sende ulike applikasjonsstrømmer til samme peer uten egen synkronisering eller multiplexing.
+En fil er også en strøm av bytes. Biblioteket har ikke en innebygd filoverføringsprotokoll. To programmer kan for eksempel avtale:
 
-## ESP32 / C++
+1. Avsender sender nøyaktig 8 bytes som angir filstørrelsen (big-endian).
+2. Avsender sender filinnholdet i mindre blokker.
+3. Mottaker leser nøyaktig det antallet bytes som størrelsen angir, og lagrer filen.
+4. Mottaker sender en kvittering når filen er ferdig lagret.
 
-PlatformIO:
+Dette gjør det mulig å skille en fil fra resten av strømmen uten JSON.
+
+### Praktisk eksempel – send én fil
+
+Eksemplet under bruker en enkel filprotokoll med kun én fil per forbindelse, maksimal størrelse 100 MiB, lokal fastsatt destinasjon, og en kvittering (`OK\n`). Det støtter ikke pause/gjenopptak, filnavn over nett eller flere samtidige filer på samme forbindelse.
+
+**Mottaker – `fil_mottaker.py`:**
+
+```python
+from pathlib import Path
+from elink import ELink
+
+MAX_FILE = 100 * 1024 * 1024
+DEST = Path("mottatt.mp3")
+TEMP = Path("mottatt.mp3.part")
+node = ELink("FIL-MOTTAKER", search_port=25001, connect_port=15003)
+
+if DEST.exists() or TEMP.exists():
+    raise SystemExit("Fjern eller flytt eksisterende mottaksfil først.")
+
+session = None
+header = bytearray()
+remaining = None
+
+with node:
+    try:
+        with TEMP.open("xb") as output:
+            print("Venter på FIL-SENDER")
+            while True:
+                event = node.receive_event(timeout=30)
+                if event is None:
+                    raise TimeoutError("Ingen data eller hendelser på 30 sekunder")
+
+                if event.sender != "FIL-SENDER":
+                    continue
+
+                if event.kind == "connected":
+                    if session is not None:
+                        raise ConnectionError("Forbindelsen ble erstattet")
+                    session = event.session
+                    continue
+
+                if event.session != session:
+                    continue
+                if event.kind == "disconnected":
+                    raise ConnectionError("Filoverføringen ble avbrutt")
+                if event.kind != "data":
+                    continue
+
+                chunk = event.data
+                if remaining is None:
+                    needed = 8 - len(header)
+                    header.extend(chunk[:needed])
+                    chunk = chunk[needed:]
+                    if len(header) < 8:
+                        continue
+                    remaining = int.from_bytes(header, "big")
+                    if remaining > MAX_FILE:
+                        raise ValueError("Filen er for stor")
+
+                if len(chunk) > remaining:
+                    raise ValueError("Mottok flere bytes enn avtalt")
+                output.write(chunk)
+                remaining -= len(chunk)
+
+                if remaining == 0:
+                    break
+
+        TEMP.rename(DEST)
+        if not node.send("FIL-SENDER", b"OK\n", session=session):
+            raise ConnectionError("Filen er lagret, men kvitteringen feilet")
+        print("Fil lagret:", DEST)
+        print("La programmet kjøre til avsenderen har fått kvittering.")
+        while node.running:
+            node.receive_event(timeout=1)
+
+    finally:
+        TEMP.unlink(missing_ok=True)
+```
+
+**Avsender – `fil_sender.py`:**
+
+```python
+from pathlib import Path
+from time import monotonic, sleep
+from elink import ELink
+
+SOURCE = Path("sang.mp3")
+PEER = "FIL-MOTTAKER"
+node = ELink("FIL-SENDER", search_port=25001, connect_port=15004)
+node.add_connection(PEER)
+
+def send_block(data, session):
+    deadline = monotonic() + 30
+    while node.get_session(PEER) == session:
+        if node.send(PEER, data, session=session):
+            return
+        if monotonic() >= deadline:
+            raise TimeoutError("Sendekøen forble full")
+        sleep(0.02)
+    raise ConnectionError("Forbindelsen ble avbrutt")
+
+with SOURCE.open("rb") as source, node:
+    size = SOURCE.stat().st_size
+    if size > 100 * 1024 * 1024:
+        raise ValueError("Filen er for stor for denne protokollen")
+
+    deadline = monotonic() + 30
+    while (session := node.get_session(PEER)) is None:
+        if monotonic() >= deadline:
+            raise TimeoutError("Fant ikke filmottakeren")
+        sleep(0.1)
+
+    send_block(size.to_bytes(8, "big"), session)
+    while block := source.read(4096):
+        send_block(block, session)
+
+    ack = bytearray()
+    deadline = monotonic() + 30
+    while monotonic() < deadline:
+        event = node.receive_event(timeout=1)
+        if event is None or event.sender != PEER:
+            continue
+        if event.session != session:
+            continue
+        if event.kind == "disconnected":
+            raise ConnectionError("Mistet forbindelse før kvittering")
+        if event.kind == "data":
+            ack.extend(event.data)
+            if not b"OK\n".startswith(ack):
+                raise ValueError("Uventet kvittering")
+            if ack == b"OK\n":
+                print("Mottakeren har bekreftet at filen er lagret.")
+                break
+    else:
+        raise TimeoutError("Mottok ingen kvittering")
+```
+
+Slik tester du:
+
+1. Legg en testfil med navnet `sang.mp3` ved siden av avsenderskriptet.
+2. Start mottaker, deretter avsender.
+3. Vent på kvitteringen før du avslutter mottakeren med Ctrl+C.
+4. Sammenlign originalfilen og `mottatt.mp3`.
+
+Mottakeren oppretter først en midlertidig `.part`-fil og gir den endelig navn etter at alle bytes er mottatt. Arbeid med testfiler i en egen mappe; ikke endre kildefilen mens den sendes, og ikke kjør flere mottakere mot samme fil.
+
+E-Link har begrensede sendekøer og mottakskøer, ikke en egen fast maksimal filstørrelse. Send i f.eks. blokker på 4096 bytes og vent ved full kø. Ved avbrudd må programmet selv bestemme om hele filen skal sendes på nytt. For produksjonsbruk kan du også legge til fil-ID, SHA-256, autentisering og gjenopptak.
+
+## 8. Bruk på ESP32
+
+E-Link kan kjøres direkte på en ESP32 med Arduino-rammeverket. Du kan dermed bruke samme ID-baserte nettverk på PC og mikrokontrollere.
+
+### PlatformIO
+
+Eksempel for et vanlig ESP32 Dev Module-kort. Tilpass kortet til maskinvaren din:
 
 ```ini
 [env:esp32]
@@ -208,141 +471,294 @@ platform = espressif32@6.10.0
 board = esp32dev
 framework = arduino
 monitor_speed = 115200
+
 build_unflags = -std=gnu++11
 build_flags = -std=gnu++17
-lib_deps = https://github.com/XxD4rkNoahtorious666xX/ELink-library.git
+
+lib_deps =
+    https://github.com/XxD4rkNoahtorious666xX/ELink-library.git
 ```
 
-Fest avhengigheten til en stabil, verifisert tag/commit ved distribusjon. Lokalt kan symlink:// brukes.
+Bruk en commit eller tag med den nye E-Link-koden når du låser produksjonsversjonen. Hvis repositoriet ennå ikke inneholder den nye utgaven, legg bibliotekets kildekode i en egen mappe under prosjektets `lib/` i stedet for GitHub-avhengigheten.
+
+### Eksempel: ESP32 som sender status til EKS Server
+
+Lagre som `src/main.cpp`. Bytt ut Wi-Fi-navn og passord.
 
 ```cpp
 #include <Arduino.h>
 #include <WiFi.h>
 #include <ELink.hpp>
 
-elink::Config config(){
-    elink::Config c;
-    c.id = "ESP32-01";
-    c.search_port = 15001;
-    return c;
+elink::Config makeConfig() {
+    elink::Config config;
+    config.id = "ESP32-Test";
+    config.search_port = 25001;
+    config.connect_port = 15000;
+    return config;
 }
-elink::ELink elinkNode(config());
-unsigned long lastAttempt = 0;
 
-void setup(){
+elink::ELink node(makeConfig());
+unsigned long lastAttempt = 0;
+unsigned long lastSend = 0;
+
+void setup() {
     Serial.begin(115200);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
-    WiFi.begin("YOUR_SSID", "YOUR_PASSWORD");
-    elinkNode.add_connection("EKS-Server");
-    lastAttempt=millis()-5000UL;
+    WiFi.begin("DITT_WIFI", "DITT_PASSORD");
+
+    node.add_connection("EKS-Server");
 }
-void loop(){
-    if(WiFi.status()!=WL_CONNECTED){
-        if(elinkNode.running()) elinkNode.stop();
+
+void loop() {
+    if (WiFi.status() != WL_CONNECTED) {
+        if (node.running()) {
+            node.stop();
+        }
+        delay(20);
+        return;
+    }
+
+    if (!node.running()) {
+        if (millis() - lastAttempt >= 5000) {
+            lastAttempt = millis();
+            if (node.start()) {
+                Serial.println("E-Link startet");
+            } else {
+                Serial.println(node.last_error().c_str());
+            }
+        }
         delay(10);
         return;
     }
-    if(!elinkNode.running() && millis()-lastAttempt>=5000UL){
-        lastAttempt=millis();
-        if(!elinkNode.start()) Serial.println(elinkNode.last_error().c_str());
-    }
-    if(elinkNode.running()){
-        elinkNode.poll();
-        while(auto evt=elinkNode.receive_event()){
-            if(evt->kind==elink::EventKind::Data){
-                Serial.write(reinterpret_cast<const uint8_t*>(evt->data.data()),evt->data.size());
+
+    node.poll();
+
+    // Send en statuslinje hvert femte sekund.
+    if (millis() - lastSend >= 5000) {
+        lastSend = millis();
+        if (node.is_connected("EKS-Server")) {
+            if (!node.send("EKS-Server", "ESP32 online\n")) {
+                Serial.println("Kunne ikke legge data i sendekø");
             }
         }
     }
-    delay(5);
+
+    // Les innkomne hendelser uten å blokkere.
+    while (auto event = node.receive_event()) {
+        if (event->kind == elink::EventKind::Data) {
+            Serial.print(event->sender.c_str());
+            Serial.print(": ");
+            Serial.write(
+                reinterpret_cast<const uint8_t*>(event->data.data()),
+                event->data.size()
+            );
+            Serial.println();
+        }
+    }
+
+    delay(10);
 }
 ```
 
-Start etter nettverkstilkobling; kall poll ca. hvert 5–20 ms. C++-kjernen har én eier/task, og må synkroniseres ved bruk fra flere tasks.
+Test ved å starte Python-serveren fra kapittel 5, flashe ESP32 og åpne seriell monitor med `pio device monitor`.
 
-C++ API, namespace elink, header ELink.hpp:
-
-- Config har id, broadcast_ip, connect_port, search_port, broadcast_ms, connect_timeout_ms, handshake_timeout_ms, keepalive_idle (sekunder), keepalive_interval (sekunder), keepalive_count, samt køgrenser.
-- ELink(Config): konstruktør.
-- bool start(), void stop(), void poll(), bool running() const, const std::string& id() const, const std::string& last_error() const.
-- bool add_connection(id), bool disconnect(id), bool is_connected(id) const; get_connections(), get_wanted_connections() returnerer std::vector<std::string>.
-- std::optional<uint64_t> get_session(id): lokal identifikator for aktiv forbindelse.
-- bool send(id, std::string_view data, uint64_t session=0): session=0 betyr ingen sesjonskontroll.
-- std::optional<Message> receive(): sender, data (std::string med vilkårlige bytes), session.
-- std::optional<Event> receive_event(): kind, sender, session, data.
+Du kan også sende rå sensorverdier eller knappestatus. For binærdata i C++ må bytelengden angis eksplisitt dersom dataene inneholder nullbytes:
 
 ```cpp
-const char payload[] = {0, 'A', 0, 'B'};
-elinkNode.send("EKS-Server", std::string_view(payload, sizeof(payload)));
+const uint8_t status[] = {0x01, 0x00, 0xFF};
+
+node.send(
+    "EKS-Server",
+    std::string_view(
+        reinterpret_cast<const char*>(status),
+        sizeof(status)
+    )
+);
 ```
 
-DesktopELink.hpp er den trådsikre desktop-adapteren, med samme transportmetoder, men uten offentlig poll eller id. CMake-targets: elink_core og elink_desktop.
+**Forskjell fra Python:** C++-motoren på ESP32 må drives med `node.poll()` regelmessig. Unngå lange blokkerende forsinkelser i hovedløkken. Kall `start()` først når nettverket er tilgjengelig. Wi-Fi-tilkobling og gjentilkobling håndteres av selve ESP32-programmet.
 
-| Standardgrenser | Desktop | ESP32 |
+## 9. Tilkoblinger og feilhåndtering
+
+### Ønskede og aktive tilkoblinger
+
+```python
+node.add_connection("ESP32-Lys")
+node.add_connection("EKS-Server")
+
+print(node.get_wanted_connections())
+print(node.get_connections())
+print(node.is_connected("ESP32-Lys"))
+```
+
+| Begrep | Betydning |
+|---|---|
+| Ønsket forbindelse | ID som programmet har bedt E-Link om å holde kontakt med |
+| Aktiv forbindelse | ID som har en etablert forbindelse akkurat nå |
+| Oppdaget enhet | ID som er annonsert via UDP, selv om ingen TCP-forbindelse er etablert |
+
+`get_connections()` viser **bare aktive forbindelser**. Den inneholder også enheter som har koblet til deg på eget initiativ. Det er ikke en liste over alle enheter på lokalnettet. Den verifiserte 0.3.0-utgaven tilbyr ingen offentlig funksjon for å hente alle oppdagede ID-er; for en komplett nettverksoversikt må f.eks. E-Link Manager også ha tilgang til oppdagelsesdata.
+
+Hvis serveren registrerer klienten som ønsket, vil serveren også forsøke å koble til den. Det er som regel tilstrekkelig at én av de to registrerer den andre.
+
+```python
+node.disconnect("ESP32-Lys")
+```
+
+Dette fjerner den lokale ID-en fra ønsket-listen og lukker eventuell aktiv forbindelse. Motparten kan likevel koble til igjen dersom den fortsatt ønsker forbindelsen.
+
+### Tilkoblingshendelser
+
+`receive_event()` gir en mer detaljert oversikt enn `receive()`:
+
+```python
+event = node.receive_event(timeout=0)
+
+if event is not None:
+    if event.kind == "connected":
+        print("Online:", event.sender)
+    elif event.kind == "disconnected":
+        print("Offline:", event.sender)
+    elif event.kind == "data":
+        print("Data:", event.sender, event.data)
+```
+
+En hendelse inneholder `kind`, `sender`, `session` og `data`. Session-ID-en er lokal og endres når en TCP-forbindelse opprettes på nytt.
+
+Velg enten `receive()` eller `receive_event()` som programmets primære mottaksfunksjon. De leser fra samme kø, ikke to uavhengige køer. Tøm mottakskøen regelmessig også i apper som hovedsakelig sender.
+
+### Når en forbindelse blir brutt
+
+- E-Link prøver å opprette ønskede forbindelser på nytt automatisk.
+- Biblioteket bruker TCP keepalive der nettverksplattformen støtter det. Det betyr ikke at gjentilkobling skjer innen en bestemt tid eller at motpartens programlogikk fungerer.
+- Data som er lagt i sendekø, men ikke mottatt før bruddet, kan gå tapt.
+- For en kritisk kommando bør applikasjonen sende en egen kvittering, eventuelt med en unik kommando-ID for å unngå dobbelt utførte handlinger.
+- For en fil eller sammensatt kommando bør mottakeren resette delvis mottatte data ved frakobling.
+
+`get_session()` og det valgfrie `session=`-argumentet gjør det mulig å sikre at en videre sending fortsatt tilhører samme forbindelse:
+
+```python
+session = node.get_session("EKS-Server")
+if session is not None:
+    accepted = node.send("EKS-Server", b"STATUS\n", session=session)
+```
+
+`send()` kan returnere `False` hvis mottakeren ikke er tilkoblet, sendekøen er full, størrelsen overskrider en køgrense eller session-ID-en ikke lenger er gyldig.
+
+## 10. Funksjonsoversikt
+
+### Python
+
+| Funksjon | Resultat / formål |
+|---|---|
+| `ELink(id, ...)` | Opprett en lokal deltaker |
+| `start()` | Start nettverksmotoren; `True` ved ny oppstart |
+| `stop()` | Lukk forbindelser og tøm køer; ønsket-listen beholdes |
+| `add_connection(id)` | Registrer ønsket forbindelse |
+| `disconnect(id)` | Fjern ønsket forbindelse og lukk aktiv forbindelse hvis den finnes |
+| `is_connected(id)` | Sjekk om forbindelsen er aktiv |
+| `get_connections()` | Liste med aktive ID-er |
+| `get_wanted_connections()` | Liste med ønskede ID-er |
+| `get_session(id)` | Session-ID for aktiv forbindelse, ellers `None` |
+| `send(id, data, session=None)` | Legg bytes i sendekø; returnerer boolsk verdi. `session` gis som nøkkelord |
+| `send_json(id, value, session=None)` | Send UTF-8 JSON med linjeskift; valgfri hjelpefunksjon |
+| `receive(timeout=None)` | `(sender, bytes)` eller `None`; hopper over tilkoblingshendelser |
+| `receive_event(timeout=None)` | Hendelse eller `None` |
+| `node.running` | Om motoren kjører |
+| `node.elinkID` | Lokal E-Link-ID |
+| `node.last_error` | Siste registrerte nettverksfeil |
+| `JSONLinesDecoder().feed(data)` | Liste med ferdige JSON-verdier fra mottatte bytes |
+
+Timeout: `None` venter til data/hendelse eller stopp; `0` sjekker uten å vente; et positivt tall angir sekunder.
+
+### C++ / ESP32
+
+```cpp
+#include <ELink.hpp>
+```
+
+C++-biblioteket tilbyr tilsvarende tilkoblingsfunksjoner, med disse viktige forskjellene:
+
+| Funksjon | C++ |
+|---|---|
+| Konfigurasjon og opprettelse | `elink::Config` og `elink::ELink node(config)` |
+| Nettverksbehandling | `node.poll()` (kalles ofte på ESP32) |
+| Send | `node.send(id, std::string_view, session)`; session 0 betyr ingen kontroll |
+| Motta | `node.receive()` gir `std::optional<elink::Message>` |
+| Hendelser | `node.receive_event()` gir `std::optional<elink::Event>` |
+| Mottatte bytes | `event->data` er en `std::string` som kan inneholde nullbytes |
+| Status | `node.running()`, `node.id()`, `node.last_error()` |
+
+På vanlig desktop-C++ finnes også et `DesktopELink`-grensesnitt som driver motoren i bakgrunnen. Konsulter headerne i kildekoden dersom du bygger et rent C++-program på PC.
+
+## 11. Nettverksinnstillinger og feilsøking
+
+### Standardinnstillinger
+
+| Innstilling | Standard | Betydning |
+|---|---:|---|
+| `network_broadcast_ip` | 255.255.255.255 | IPv4-adresse for oppdagelse |
+| `connect_port` | 15000 | Enhetens lokale TCP-lytteport |
+| `search_port` | 15001 | Felles UDP-port for oppdagelse |
+| `broadcast_interval` | 5 s | Intervall mellom UDP-annonser |
+| `connect_timeout` | 2 s | Timeout for forsøk på TCP-tilkobling |
+| `handshake_timeout` | 5 s | Timeout for utveksling av identitet |
+| `keepalive_idle` | 5 s | Ønsket inaktiv tid før TCP keepalive-prober |
+| `keepalive_interval` | 5 s | Ønsket intervall mellom TCP keepalive-prober |
+| `keepalive_count` | 3 | Ønsket antall ubesvarte prober |
+
+Keepalive-innstillinger kan avvike på forskjellige plattformer. C++ bruker `broadcast_ip`, og tidsintervaller for oppdagelse og handshakes har `_ms`-suffiks.
+
+### Standard køgrenser
+
+| Ressurs | PC / Python | ESP32 |
 |---|---:|---:|
-| Aktive + pågående TCP-sockets | 64 | 4 |
-| Sendekø per peer | 1 MiB | 16 KiB |
-| Mottakskø, samlet data | 4 MiB | 24 KiB |
-| Mottakshendelser inkl. reserverte avslutninger | 2048 | 128 |
-| Maks. størrelse på intern socket-lesing | 16 KiB | 4 KiB |
+| Maksimalt antall forbindelser (inkludert ventende) | 64 | 4 |
+| Sendekø per mottaker | 1 MiB | 16 KiB |
+| Samlet mottakskø (bytes) | 4 MiB | 24 KiB |
+| Mottakshendelser | 2048 | 128 |
 
-Dette er buffere, ikke filstørrelsesgrenser. Når mottakskøen er full, pauses socket-lesing slik at TCP-flytkontroll gir mottrykk. Ingen rå bytes droppes på grunn av bibliotekets fulle mottakskø. Ved nettverksbrudd kan ikke-leverte bytes likevel gå tapt. Brudd kan observeres først når lesing gjenopptas dersom køen er full. Nye forbindelser kan vente til det er plass til livssyklushendelser.
+Verdiene kan justeres med `max_connections`, `max_send_bytes`, `max_receive_bytes` og `max_receive_events`. Dette er køgrenser, ikke maksimal filstørrelse eller et løfte om at enheten har tilstrekkelig RAM.
 
-## Protokollversjon 2
+### Vanlige problemer
 
-UDP-discovery, nøyaktig 10+N bytes:
+| Problem | Hva du bør kontrollere |
+|---|---|
+| `No module named elink` | Installer pakken med samme Python som du starter programmet med. |
+| `not a supported wheel on this platform` | Feil Python-versjon, operativsystem eller prosessorarkitektur i wheel-filen. |
+| `Address already in use` | En annen instans bruker porten. Gi lokale TCP-lyttere ulike porter. |
+| `WinError 10013` | Kontroller brannmur, portkonflikt eller reserverte porter. Prøv annen ledig UDP-/TCP-port; alle deltakere må ha samme UDP-søkeport. |
+| Enheten blir ikke tilkoblet | Kontroller ID, felles søkeport, protokollversjon og at UDP-broadcast når fram. |
+| Bare én enhet vises | `get_connections()` viser aktive TCP-forbindelser, ikke alle oppdagede enheter. |
+| `send()` returnerer `False` | Sjekk forbindelse, session og størrelse på data. Del opp store sendinger og vent på ledig kø. |
+| JSON kan ikke leses | Bruk `JSONLinesDecoder` og separate parsere per session. Unngå `json.loads()` direkte på et TCP-mottak. |
+| ESP32 svarer ikke | Kontroller Wi-Fi, `node.start()`, hyppige `node.poll()` og eventuell blokkering i `loop()`. |
+| Enheter på ulike nett finner ikke hverandre | Vanlig UDP-broadcast går normalt ikke mellom subnett, VLAN eller isolerte gjestenett. |
 
-| Offset | Lengde | Felt |
-|---:|---:|---|
-| 0 | 4 | ASCII ELNK |
-| 4 | 1 | Versjon = 2 |
-| 5 | 1 | Type = 1, discovery |
-| 6 | 2 | ID-lengde N, big-endian |
-| 8 | 2 | TCP-port, big-endian |
-| 10 | N | UTF-8-ID |
+Ved feilsøking bør du tillate innkommende UDP på valgt søkeport og TCP på enhetens lokale lytteport i brannmuren for det betrodde lokalnettet.
 
-TCP-handshake, én gang fra begge sider:
+### Sikkerhet
 
-| Offset | Lengde | Felt |
-|---:|---:|---|
-| 0 | 4 | ASCII ELNK |
-| 4 | 1 | Versjon = 2 |
-| 5 | 1 | Type = 2, handshake |
-| 6 | 2 | ID-lengde N, big-endian |
-| 8 | N | UTF-8-ID |
-| 8+N | Vilkårlig | Rå applikasjonsbytes |
+E-Link-ID er et navn, ikke en autentisert identitet. Den beskrevne bibliotekutgaven krypterer ikke trafikken og autentiserer ikke motparten. Bruk E-Link på et betrodd lokalnett og ikke videresend portene direkte fra internett. Dersom kommandoer styrer fysisk utstyr eller andre kritiske funksjoner, må programmet validere avsendere og kommandoer samt definere sikker oppførsel ved tapt forbindelse.
 
-ID må være gyldig UTF-8, maks. 128 Unicode-skalarer og 512 byte, uten NUL og ikke bare ASCII-mellomrom/kontrolltegn. Ved utgående tilkobling sjekkes at motparten har ønsket ID. Inngående ID-er kan aksepteres selv om de ikke er ønsket. Ved samtidig duplikattilkobling fra samme IP foretrekkes forbindelsen initiert av leksikografisk mindre ID. ID-er skal være unike.
+---
 
-Etter handshake finnes ingen transport-frame, JSON-envelope, escape-regel eller linjeskiftkrav. OS/lwIP sender native TCP-keepalive-prober uten at de blir del av applikasjonsstrømmen. Justering av individuelle keepalive-parametere er best effort: eksakte tidsgrenser og antall prober avhenger av OS/lwIP. Det er ikke en garanti for at motpartens applikasjon svarer. Applikasjonsheartbeat og kvitteringer tilhører brukerprogrammet.
+## Kort oppsummert
 
-## Sikkerhet
+```python
+from elink import ELink
 
-Ingen innebygd autentisering eller kryptering. ID er ikke identitetsbevis. Bruk betrodd avgrenset lokalnett, ikke eksponer portene mot internett. Valider applikasjonsdata, størrelser og kommandoer. Kritisk styring må ha uavhengige sikkerhetsmekanismer.
+node = ELink("Min-Enhet", search_port=25001)
+node.add_connection("EKS-Server")
 
-## Bygg og test
-
-```powershell
-python -m pip install .
-python -m unittest discover -s tests -v
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-cd tests/esp32
-pio run
+with node:
+    while node.running:
+        result = node.receive(timeout=1)
+        if result is not None:
+            sender, data = result
+            print(sender, data)
 ```
 
-ESP32-testen er kun kompilering/linking, ikke produksjonsfirmware.
-
-## Oppdatering fra 0.2.x
-
-1. Bytt kildekode, bygg nye wheels og firmware, og installer på alle enheter.
-2. Python send(id, dict) erstattes av send(id, bytes) eller send_json. receive returnerer bytes, ikke dict.
-3. C++ Message.json er erstattet av Message.data (binær std::string).
-4. Tidligere heartbeat_interval/heartbeat_timeout og heartbeat_ms/heartbeat_timeout_ms erstattes av native keepalive-innstillinger. dropped_messages er fjernet.
-5. Slett gamle src/Json.hpp og tests/test_json.cpp i repositoryet etter utpakking. De brukes ikke i ny versjon; Wire.hpp og test_wire.cpp erstatter dem.
-6. Behold eksisterende .github/workflows og automatisk publisering. Kildepakken overskriver ikke workflowene. ESP32-jobben skal bygge tests/esp32; CMake skal kjøre ctest. Det eksisterende Windows-testfilteret test_tcp_heartbeat_without_any_udp_broadcast finnes fortsatt, men testen sjekker nå en rå TCP-forbindelse uten discovery eller innskutte heartbeat-bytes.
-7. Pakkeversjon 0.3.0 er satt i pyproject.toml, library.json, library.properties og CMakeLists.txt. Publiser i tråd med din eksisterende release-pipeline.
-
-Kildepakken tar utgangspunkt i tilgjengelig 0.2.0-kjerne, med ny transport. Eventuelle andre lokale endringer i 0.2.1 må flettes inn ved behov. GitHub-repositoryet er ikke endret direkte.
+**E-Link tar hånd om hvordan enhetene finner og kobler seg til hverandre. Du bestemmer hva de skal kommunisere.**
