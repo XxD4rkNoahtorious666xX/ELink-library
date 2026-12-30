@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elektra-elink"
-version = "0.3.0"
+version = "0.3.1"
 description = "E-Link automatic peer discovery and native TCP byte streams"
 readme = "README.md"
 requires-python = ">=3.8"
