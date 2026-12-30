@@ -7,7 +7,7 @@ from time import monotonic, sleep
 from typing import NamedTuple
 from . import _native
 
-__all__ = ["ELink", "StreamEvent", "JSONLinesDecoder"]
+__all__ = ["ELink", "StreamEvent", "JSONLinesDecoder", "DiscoveredPeer", "discover_peers"]
 
 
 class StreamEvent(NamedTuple):
@@ -36,6 +36,43 @@ def _int(value, low, high, name):
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"{name} must be an integer between {low} and {high}")
     return value
+
+
+class DiscoveredPeer(NamedTuple):
+    elink_id: str
+    ip: str
+    connect_port: int
+
+
+def discover_peers(search_port: int = 15001, duration: float = 6.0):
+    """Passively discover wire-v2 E-Link advertisements.
+
+    Opens a shared UDP receive socket only; no ID is announced and no TCP
+    connection is opened. Blocks for duration seconds. Distinct endpoints
+    are retained even when several devices advertise the same ID.
+    """
+    _int(search_port, 1, 65535, "search_port")
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Duration must be positive and finite")
+    found = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        receiver.bind(("0.0.0.0", search_port))
+        deadline = monotonic() + duration
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            receiver.settimeout(remaining)
+            try:
+                data, (ip, _) = receiver.recvfrom(65535)
+            except socket.timeout:
+                break
+            decoded = _native.parse_advertisement(data)
+            if decoded is not None:
+                elink_id, port = decoded
+                found.add(DiscoveredPeer(elink_id, ip, port))
+    return sorted(found, key=lambda p: (p.elink_id.casefold(), p.ip, p.connect_port))
 
 
 class ELink:

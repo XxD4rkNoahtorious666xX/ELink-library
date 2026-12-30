@@ -2,6 +2,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include "DesktopELink.hpp"
+#include "Wire.hpp"
 #include <exception>
 #include <memory>
 using elink::DesktopELink;
@@ -106,7 +107,17 @@ PyObject* receive_event(PyObject*,PyObject* object){return safe([&]()->PyObject*
     return Py_BuildValue("(ssKy#)",kind,event->sender.c_str(),static_cast<unsigned long long>(event->session),
                          event->data.data(),static_cast<Py_ssize_t>(event->data.size()));
 });}
+// Reuse the same wire parser as the active C++ E-Link receiver.
+PyObject* parse_advertisement(PyObject*,PyObject* args){return safe([&]()->PyObject*{
+    const char* bytes; Py_ssize_t size;
+    if(!PyArg_ParseTuple(args,"y#",&bytes,&size))return nullptr;
+    std::string id;std::uint16_t port=0;
+    if(!elink::wire::parse_advertisement(
+            std::string_view(bytes,static_cast<std::size_t>(size)),id,port))Py_RETURN_NONE;
+    return Py_BuildValue("(s#I)",id.data(),static_cast<Py_ssize_t>(id.size()),static_cast<unsigned int>(port));
+});}
 PyMethodDef methods[]={
+    {"parse_advertisement",parse_advertisement,METH_VARARGS,nullptr},
     {"create",create,METH_VARARGS,nullptr},{"start",start,METH_O,nullptr},
     {"stop",stop,METH_O,nullptr},{"running",running,METH_O,nullptr},
     {"last_error",last_error,METH_O,nullptr},{"add_connection",add_connection,METH_VARARGS,nullptr},
